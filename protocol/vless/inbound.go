@@ -319,6 +319,10 @@ func parseServerDecryption(raw string) (serverDecryptionConfig, error) {
 		if segment == "" {
 			return cfg, E.New("invalid empty segment in decryption string")
 		}
+		if paddingPhase && len(segment) < 20 {
+			paddingParts = append(paddingParts, segment)
+			continue
+		}
 		if data, err := base64.RawURLEncoding.DecodeString(segment); err == nil {
 			if len(data) == 32 || len(data) == 64 {
 				cfg.keys = append(cfg.keys, data)
@@ -326,10 +330,6 @@ func parseServerDecryption(raw string) (serverDecryptionConfig, error) {
 				continue
 			}
 			return cfg, E.New("invalid decryption key length: ", len(data))
-		}
-		if paddingPhase {
-			paddingParts = append(paddingParts, segment)
-			continue
 		}
 		return cfg, E.New("invalid decryption key: ", segment)
 	}
@@ -357,6 +357,6 @@ func (h *inboundTransportHandler) NewConnectionEx(ctx context.Context, conn net.
 	(*Inbound)(h).newConnectionExInternal(ctx, conn, metadata, onClose, false)
 }
 
-func (h *Inbound) References() []string {
-	return h.references
+func (h *Inbound) References() ([]string, []string) {
+	return h.references, nil
 }

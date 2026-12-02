@@ -107,18 +107,18 @@ func (m *sniMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 type Inbound struct {
 	inbound.Adapter
-	ctx            context.Context
-	router         adapter.Router
-	logger         logger.ContextLogger
-	options        option.TrustTunnelInboundOptions
-	listener       *listener.Listener
-	service        *trusttunnel.Service
+	ctx             context.Context
+	router          adapter.Router
+	logger          logger.ContextLogger
+	options         option.TrustTunnelInboundOptions
+	listener        *listener.Listener
+	service         *trusttunnel.Service
 	fallbackHandler http.Handler
-	h2Server       *http2.Server
-	http3Server    *http3.Server
-	httpTLSConfig  tls.ServerConfig
-	http3TLSConfig tls.ServerConfig
-	network        []string
+	h2Server        *http2.Server
+	http3Server     *http3.Server
+	httpTLSConfig   tls.ServerConfig
+	http3TLSConfig  tls.ServerConfig
+	network         []string
 	// randomReloader: текущий набор проверок ClientHello.Random — статичные
 	// client_random_prefix ИЛИ секреты ротации client_random_prefix_secret
 	// (соединение принимается, если подходит под ЛЮБУЮ запись). Набор
@@ -283,7 +283,8 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return err
 		}
 		h.http3Server = &http3.Server{
-			Handler: h3Handler,
+			Handler:     h3Handler,
+			IdleTimeout: trusttunnel.DefaultSessionTimeout,
 			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 				conn.SetCongestionControl(congestionControlFactory(conn))
 				return ctx

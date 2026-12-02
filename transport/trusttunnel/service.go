@@ -317,3 +317,7 @@ func parseLocalAddr(r *http.Request) net.Addr {
 	}
 	return nil
 }
+
+func (w *h2ConnWrapper) NeedAdditionalReadDeadline() bool {
+	return true
+}

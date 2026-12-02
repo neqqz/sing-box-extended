@@ -5,6 +5,7 @@ import (
 	stdtls "crypto/tls"
 	"encoding/base64"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -69,10 +70,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	if options.TLS != nil {
 		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
-			Context:       ctx,
-			Logger:        logger,
-			ServerAddress: options.Server,
-			Options:       common.PtrValueOrDefault(options.TLS),
+			Context:        ctx,
+			Logger:         logger,
+			ServerAddress:  options.Server,
+			Options:        common.PtrValueOrDefault(options.TLS),
+			DomainResolver: options.DomainResolver,
 			KTLSCompatible: common.PtrValueOrDefault(options.Transport).Type == "" &&
 				!common.PtrValueOrDefault(options.Multiplex).Enabled &&
 				options.Flow == "",
@@ -80,7 +82,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		if err != nil {
 			return nil, err
 		}
-		outbound.tlsDialer = tls.NewDialer(outboundDialer, outbound.tlsConfig)
+		if outbound.tlsConfig != nil {
+			outbound.tlsDialer = tls.NewDialer(outboundDialer, outbound.tlsConfig)
+		}
 	}
 	if options.Transport != nil {
 		outbound.transport, err = v2ray.NewClientTransport(ctx, logger, outbound.dialer, outbound.serverAddr, common.PtrValueOrDefault(options.Transport), outbound.tlsConfig)
@@ -440,6 +444,8 @@ type clientEncryptionConfig struct {
 	padding string
 }
 
+var clientEncryptionPaddingPattern = regexp.MustCompile(`^[0-9]+-[0-9]+-[0-9]+$`)
+
 func parseClientEncryption(raw string) (clientEncryptionConfig, error) {
 	var cfg clientEncryptionConfig
 	raw = strings.TrimSpace(raw)
@@ -478,6 +484,10 @@ func parseClientEncryption(raw string) (clientEncryptionConfig, error) {
 		if segment == "" {
 			return cfg, E.New("invalid empty segment in encryption string")
 		}
+		if paddingPhase && len(segment) < 20 && clientEncryptionPaddingPattern.MatchString(segment) {
+			paddingParts = append(paddingParts, segment)
+			continue
+		}
 		if data, err := base64.RawURLEncoding.DecodeString(segment); err == nil {
 			if len(data) == 32 || len(data) == 1184 {
 				cfg.keys = append(cfg.keys, data)
@@ -485,10 +495,6 @@ func parseClientEncryption(raw string) (clientEncryptionConfig, error) {
 				continue
 			}
 			return cfg, E.New("invalid encryption key length: ", len(data))
-		}
-		if paddingPhase {
-			paddingParts = append(paddingParts, segment)
-			continue
 		}
 		return cfg, E.New("invalid encryption key: ", segment)
 	}
