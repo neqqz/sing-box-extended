@@ -288,6 +288,6 @@ replace github.com/sagernet/sing-mux => github.com/shtorm-7/sing-mux v0.3.10-ext
 
 replace github.com/kulikov0/headless-client => github.com/shtorm-7/headless-client v0.1.0-extended-1.0.0
 
-replace github.com/sagernet/quic-go => github.com/neqqz/quic-go v0.0.0-20261211075332-c36d0e77dc23
+replace github.com/sagernet/quic-go => github.com/neqqz/quic-go v0.0.0-20261213140747-9bfacbc1ff9d
 
 replace github.com/metacubex/utls => github.com/neqqz/utls v1.8.8-0.20261211075339-2f914996c61b
