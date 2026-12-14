@@ -99,6 +99,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Password:                options.Password,
 		QUIC:                    options.QUIC,
 		DisablePathMTUDiscovery: options.DisablePathMTUDiscovery,
+		IdleTimeout:             options.IdleTimeout.Build(),
+		KeepAlivePeriod:         options.KeepAlivePeriod.Build(),
 		CongestionControl:       options.CongestionController,
 		CWND:                    options.CWND,
 		HealthCheck:             options.HealthCheck,

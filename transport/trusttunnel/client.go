@@ -37,6 +37,8 @@ type ClientOptions struct {
 	Password                string
 	QUIC                    bool
 	DisablePathMTUDiscovery bool
+	IdleTimeout             time.Duration
+	KeepAlivePeriod         time.Duration
 	CongestionControl       string
 	CWND                    int
 	HealthCheck             bool
@@ -168,9 +170,13 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 				options.TLSConfig.SetNextProtos([]string{"h3"})
 			}
 		}
+		idleTimeout := options.IdleTimeout
+		if idleTimeout == 0 {
+			idleTimeout = DefaultSessionTimeout * 2
+		}
 		quicConfig := &quic.Config{
-			MaxIdleTimeout:          DefaultSessionTimeout * 2,
-			KeepAlivePeriod:         DefaultKeepAlivePeriod,
+			MaxIdleTimeout:          idleTimeout,
+			KeepAlivePeriod:         options.KeepAlivePeriod,
 			DisablePathMTUDiscovery: options.DisablePathMTUDiscovery,
 		}
 		client.quicDialer = func(dialCtx context.Context) (*quic.Conn, io.Closer, error) {

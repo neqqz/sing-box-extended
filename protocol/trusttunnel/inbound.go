@@ -290,9 +290,13 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				return ctx
 			},
 		}
+		idleTimeout := h.options.IdleTimeout.Build()
+		if idleTimeout == 0 {
+			idleTimeout = trusttunnel.DefaultSessionTimeout * 2
+		}
 		quicConfig := &quic.Config{
-			MaxIdleTimeout:          trusttunnel.DefaultSessionTimeout * 2,
-			KeepAlivePeriod:         trusttunnel.DefaultKeepAlivePeriod,
+			MaxIdleTimeout:          idleTimeout,
+			KeepAlivePeriod:         h.options.KeepAlivePeriod.Build(),
 			MaxIncomingStreams:      4096,
 			Allow0RTT:               true,
 			DisablePathMTUDiscovery: h.options.DisablePathMTUDiscovery,

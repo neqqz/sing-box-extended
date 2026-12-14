@@ -28,6 +28,8 @@ type TrustTunnelInboundOptions struct {
 	CongestionController         string                     `json:"congestion_controller,omitempty"`
 	CWND                         int                        `json:"cwnd,omitempty"`
 	DisablePathMTUDiscovery      bool                       `json:"disable_path_mtu_discovery,omitempty"`
+	IdleTimeout                  badoption.Duration         `json:"idle_timeout,omitempty"`
+	KeepAlivePeriod              badoption.Duration         `json:"keep_alive_period,omitempty"`
 	Timing                       *TrustTunnelTimingOptions  `json:"timing,omitempty"`
 	ClientRandomPrefix           badoption.Listable[string] `json:"client_random_prefix,omitempty"`
 	ClientRandomPrefixSecret     badoption.Listable[string] `json:"client_random_prefix_secret,omitempty"`
@@ -63,6 +65,8 @@ type TrustTunnelOutboundOptions struct {
 	CongestionController    string                       `json:"congestion_controller,omitempty"`
 	CWND                    int                          `json:"cwnd,omitempty"`
 	DisablePathMTUDiscovery bool                         `json:"disable_path_mtu_discovery,omitempty"`
+	IdleTimeout             badoption.Duration           `json:"idle_timeout,omitempty"`
+	KeepAlivePeriod         badoption.Duration           `json:"keep_alive_period,omitempty"`
 	Timing                  *TrustTunnelTimingOptions    `json:"timing,omitempty"`
 	Multiplex               *TrustTunnelMultiplexOptions `json:"multiplex,omitempty"`
 	UDPPadding              *TrustTunnelPaddingOptions   `json:"udp_padding,omitempty"`
