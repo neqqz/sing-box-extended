@@ -48,7 +48,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
       - name: Check input version
         if: github.event_name == 'workflow_dispatch'
         run: |-
@@ -126,7 +126,7 @@ jobs:
         if: ${{ ! matrix.legacy_win7 }}
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
       - name: Cache Go for Windows 7
         if: matrix.legacy_win7
         id: cache-go-for-windows7
@@ -134,7 +134,7 @@ jobs:
         with:
           path: |
             ~/go/go_win7
-          key: go_win7_1258
+          key: go_win7_12612
       - name: Setup Go for Windows 7
         if: matrix.legacy_win7 && steps.cache-go-for-windows7.outputs.cache-hit != 'true'
         env:
@@ -486,7 +486,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
@@ -600,7 +600,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
       - name: Setup Android NDK
         id: setup-ndk
         uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
@@ -727,7 +727,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       # NaiveProxy outbound for the Linux desktop daemon. This mirrors the
       # "glibc" path of the main `build` job as closely as possible — that is
@@ -775,7 +775,7 @@ jobs:
             ~/cronet-go/naiveproxy/src/gn/out/
             ~/cronet-go/naiveproxy/src/chrome/build/pgo_profiles/
             ~/cronet-go/naiveproxy/src/out/sysroot-build/
-          key: chromium-toolchain-desktop-linux-amd64-arm64-arm-${{ hashFiles('.github/CRONET_GO_VERSION') }}
+          key: chromium-toolchain-desktop-linux-amd64-arm64-${{ hashFiles('.github/CRONET_GO_VERSION') }}
 
       - name: Download Chromium toolchain
         if: matrix.target == 'linux'
@@ -784,7 +784,6 @@ jobs:
           cd ~/cronet-go
           go run ./cmd/build-naive --target=linux/amd64 download-toolchain
           go run ./cmd/build-naive --target=linux/arm64 download-toolchain
-          go run ./cmd/build-naive --target=linux/arm download-toolchain
 
       - name: Set Chromium toolchain environment
         if: matrix.target == 'linux'
@@ -795,18 +794,17 @@ jobs:
           go run ./cmd/build-naive --target=linux/amd64 env >> $GITHUB_ENV
           # Per-arch env for cross package passes (clang --target + sysroot)
           go run ./cmd/build-naive --target=linux/arm64 env > "$RUNNER_TEMP/cronet-env-arm64"
-          go run ./cmd/build-naive --target=linux/arm env > "$RUNNER_TEMP/cronet-env-arm"
-
-      - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 26.7.0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
-          version: 10.15.0
+          package_json_file: clients/desktop/package.json
           run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: clients/desktop/package.json
 
       - name: Set tag
         shell: bash
@@ -837,17 +835,6 @@ jobs:
         run: |
           test -f service/admin_panel/dist/index.html
           ls -la service/admin_panel/dist | head -20
-
-      - name: Fix packageManager pin
-        working-directory: clients/desktop
-        shell: bash
-        run: |
-          # package.json pins broken pnpm@11.13.0 — use pnpm 10
-          if command -v jq >/dev/null 2>&1; then
-            jq '.packageManager = "pnpm@10.15.0"' package.json > package.json.tmp && mv package.json.tmp package.json
-          else
-            sed -i 's/"packageManager": "pnpm@[^"]*"/"packageManager": "pnpm@10.15.0"/' package.json || true
-          fi
 
       - name: Install desktop deps
         working-directory: clients/desktop
@@ -918,10 +905,6 @@ jobs:
             load_cronet_env "$RUNNER_TEMP/cronet-env-arm64"
             export CGO_ENABLED=0
             pnpm run package:linux -- arm64
-
-            load_cronet_env "$RUNNER_TEMP/cronet-env-arm"
-            export CGO_ENABLED=0
-            pnpm run package:linux -- armv7l
           else
             pnpm run package:${{ matrix.target }}
           fi
@@ -943,7 +926,7 @@ jobs:
           git init "$RUNNER_TEMP/cronet-go-lib"
           git -C "$RUNNER_TEMP/cronet-go-lib" remote add origin https://github.com/sagernet/cronet-go.git
           git -C "$RUNNER_TEMP/cronet-go-lib" sparse-checkout set --no-cone \
-            /lib/linux_amd64/libcronet.so /lib/linux_arm64/libcronet.so /lib/linux_arm/libcronet.so
+            /lib/linux_amd64/libcronet.so /lib/linux_arm64/libcronet.so
           git -C "$RUNNER_TEMP/cronet-go-lib" fetch --depth=1 --filter=blob:none origin "$CRONET_GO_VERSION"
           git -C "$RUNNER_TEMP/cronet-go-lib" checkout FETCH_HEAD
           # amd64
@@ -953,9 +936,6 @@ jobs:
           # arm64
           find clients/desktop/release -maxdepth 1 -type d \( -name 'linux-arm64-unpacked' -o -name '*arm64*' \) -print \
             -exec cp "$RUNNER_TEMP/cronet-go-lib/lib/linux_arm64/libcronet.so" {} \; 2>/dev/null || true
-          # armv7l
-          find clients/desktop/release -maxdepth 1 -type d \( -name 'linux-armv7l-unpacked' -o -name '*armv7*' -o -name '*armhf*' \) -print \
-            -exec cp "$RUNNER_TEMP/cronet-go-lib/lib/linux_arm/libcronet.so" {} \; 2>/dev/null || true
 
 
       - name: Collect artifacts
