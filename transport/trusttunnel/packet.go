@@ -26,7 +26,6 @@ type clientPacketConn struct {
 	readMtx    sync.Mutex
 	paddingMin int
 	paddingMax int
-	appName    string
 }
 
 func (u *clientPacketConn) FrontHeadroom() int {
@@ -120,20 +119,16 @@ func (u *clientPacketConn) writePacketToServer(buffer *buf.Buffer, destination M
 		return E.New("payload too large")
 	}
 
+	var padBuf [MaxUDPPadding]byte
 	var appBytes []byte
 	if u.paddingMax > 0 {
 		padLen := randomUDPPaddingLength(u.paddingMin, u.paddingMax)
-		if padLen > 255 {
-			padLen = 255
+		if padLen > MaxUDPPadding {
+			padLen = MaxUDPPadding
 		}
 		if padLen > 0 {
-			appBytes = randomASCII(padLen)
-		}
-	} else if u.appName != "" {
-		if len(u.appName) <= 255 {
-			appBytes = []byte(u.appName)
-		} else {
-			appBytes = []byte(u.appName[:255])
+			appBytes = padBuf[:padLen]
+			fillRandomASCII(appBytes)
 		}
 	}
 	appLen := len(appBytes)

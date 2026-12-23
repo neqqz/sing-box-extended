@@ -134,6 +134,9 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 	} else if options.DisableSNI {
 		tlsConfig.InsecureSkipVerify = true
 		tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return E.New("tls: no peer certificates")
+			}
 			verifyOptions := x509.VerifyOptions{
 				Roots:         tlsConfig.RootCAs,
 				DNSName:       serverName,

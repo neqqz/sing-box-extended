@@ -1,8 +1,10 @@
 package obfs
 
 import (
-	randv2 "math/rand/v2"
+	"math/rand/v2"
 	"net"
+	"net/netip"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -10,7 +12,10 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-const DefaultJitterPackets = 5
+const (
+	DefaultJitterPackets = 5
+	maxJitterPeers       = 4096
+)
 
 // NewJitterConn возвращает net.Conn с задержками на первых packets пакетах.
 // Если maxMS <= 0, возвращает исходный conn без обёртки.
@@ -72,8 +77,10 @@ func (c *jitterConn) Upstream() any {
 	return c.Conn
 }
 
-// NewJitterPacketConn возвращает net.PacketConn с задержками на первых packets датаграммах.
-// Если maxMS <= 0, возвращает исходный conn без обёртки.
+// NewJitterPacketConn возвращает net.PacketConn с задержками на первых packets датаграммах
+// для каждого адреса назначения (per-peer), чтобы серверный QUIC-сокет не отключал
+// джиттер навсегда после первых packets пакетов первого клиента.
+// Если maxMS <= 0, возвращает исходный conn без обёртки (сохраняя OOB/ECN/GSO в quic-go).
 func NewJitterPacketConn(conn net.PacketConn, minMS, maxMS, packets int) net.PacketConn {
 	if maxMS <= 0 || conn == nil {
 		return conn
@@ -92,6 +99,7 @@ func NewJitterPacketConn(conn net.PacketConn, minMS, maxMS, packets int) net.Pac
 		minMS:      minMS,
 		maxMS:      maxMS,
 		packets:    packets,
+		peers:      make(map[netip.AddrPort]int),
 	}
 }
 
@@ -100,16 +108,42 @@ type jitterPacketConn struct {
 	minMS   int
 	maxMS   int
 	packets int
-	count   atomic.Int64
+	mtx     sync.Mutex
+	peers   map[netip.AddrPort]int
+}
+
+func (c *jitterPacketConn) shouldJitter(addr net.Addr) bool {
+	if c.packets < 0 {
+		return true
+	}
+	var key netip.AddrPort
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		key = a.AddrPort()
+	default:
+		if addr != nil {
+			key, _ = netip.ParseAddrPort(addr.String())
+		}
+	}
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	if n, ok := c.peers[key]; ok {
+		if n >= c.packets {
+			return false
+		}
+		c.peers[key] = n + 1
+		return true
+	}
+	if len(c.peers) >= maxJitterPeers {
+		clear(c.peers)
+	}
+	c.peers[key] = 1
+	return true
 }
 
 func (c *jitterPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if c.packets < 0 {
+	if c.shouldJitter(addr) {
 		sleepJitter(c.minMS, c.maxMS)
-	} else if c.count.Load() <= int64(c.packets) {
-		if int(c.count.Add(1)) <= c.packets {
-			sleepJitter(c.minMS, c.maxMS)
-		}
 	}
 	return c.PacketConn.WriteTo(p, addr)
 }
@@ -129,7 +163,7 @@ func sleepJitter(minMS, maxMS int) {
 	span := maxMS - minMS
 	var ms int
 	if span > 0 {
-		ms = minMS + randv2.IntN(span+1)
+		ms = minMS + rand.IntN(span+1)
 	} else {
 		ms = minMS
 	}

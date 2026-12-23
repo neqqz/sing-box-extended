@@ -11,13 +11,13 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-func NewCongestionControl(name string, cwnd int, timeFunc func() time.Time) (func(conn *quic.Conn) congestion.CongestionControl, error) {
+func NewCongestionControl(name string, _ int, timeFunc func() time.Time) (func(conn *quic.Conn) congestion.CongestionControl, error) {
 	if timeFunc == nil {
 		timeFunc = time.Now
 	}
-	if cwnd == 0 {
-		cwnd = 32
-	}
+	// Note: sing-quic's NewBbrSenderWithProfile and NewCubicSender do not expose
+	// an initial CWND parameter yet, so the cwnd argument is currently ignored.
+	// "bbr2" and "bbr3" alias BBR ProfileStandard on QUIC.
 	switch strings.ToLower(name) {
 	case "", "bbr", "bbr2", "bbr3", "bbr_standard":
 		return func(conn *quic.Conn) congestion.CongestionControl {

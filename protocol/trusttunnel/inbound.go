@@ -247,6 +247,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		prefixChecker := obfs.NewPrefixChecker(rawListener.Addr(), randomProvider, h.options.ClientRandomPrefixLen, h.options.FallbackServer, int(h.options.FallbackSNIPort), h.logger)
 		if err = h.httpTLSConfig.Start(); err != nil {
+			_ = rawListener.Close()
 			return err
 		}
 
@@ -271,7 +272,6 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err = h.http3TLSConfig.Start(); err != nil {
 			return err
 		}
-		scope.Add(h.http3TLSConfig.Close)
 		udpConn, err := h.listener.ListenUDP()
 		if err != nil {
 			return err
@@ -282,17 +282,17 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err != nil {
 			return err
 		}
+		idleTimeout := h.options.IdleTimeout.Build()
+		if idleTimeout == 0 {
+			idleTimeout = trusttunnel.DefaultSessionTimeout * 2
+		}
 		h.http3Server = &http3.Server{
 			Handler:     h3Handler,
-			IdleTimeout: trusttunnel.DefaultSessionTimeout,
+			IdleTimeout: idleTimeout,
 			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 				conn.SetCongestionControl(congestionControlFactory(conn))
 				return ctx
 			},
-		}
-		idleTimeout := h.options.IdleTimeout.Build()
-		if idleTimeout == 0 {
-			idleTimeout = trusttunnel.DefaultSessionTimeout * 2
 		}
 		quicConfig := &quic.Config{
 			MaxIdleTimeout:          idleTimeout,
@@ -388,7 +388,7 @@ func (h *Inbound) acceptLoop(rawListener net.Listener, checker *obfs.PrefixCheck
 				return
 			}
 			var netErr net.Error
-			if errors.As(err, &netErr) && (netErr.Temporary() || netErr.Timeout()) { //nolint:staticcheck
+			if errors.As(err, &netErr) && netErr.Timeout() {
 				delay = min(max(delay*2, 5*time.Millisecond), time.Second)
 				h.logger.Warn("trusttunnel: accept: ", err, "; retrying in ", delay)
 				select {

@@ -23,11 +23,8 @@ const (
 	ICMPMagicAddress          = "_icmp"
 	DefaultHealthCheckTimeout = 7 * time.Second
 	DefaultSessionTimeout     = 30 * time.Second
-	DefaultKeepAlivePeriod    = 10 * time.Second
 
-	AuthBasicPrefix         = "Basic "
-	ProxyAuthRealm          = "Authorization Required"
-	ProxyAuthenticateHeader = "Basic realm=\"Authorization Required\""
+	AuthBasicPrefix = "Basic "
 
 	MaxUDPPadding = 255
 )
@@ -79,12 +76,10 @@ func randomUDPPaddingLength(min, max int) int {
 
 const asciiLetters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
-func randomASCII(n int) []byte {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = asciiLetters[randv2.IntN(len(asciiLetters))]
+func fillRandomASCII(dst []byte) {
+	for i := range dst {
+		dst[i] = asciiLetters[randv2.IntN(len(asciiLetters))]
 	}
-	return b
 }
 
 type httpConn struct {

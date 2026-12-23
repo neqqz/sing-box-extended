@@ -11,7 +11,6 @@ import (
 	"errors"
 	"math/rand"
 	"net"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -31,8 +30,6 @@ import (
 	"golang.org/x/net/http2"
 
 	"github.com/sagernet/quic-go"
-	"github.com/sagernet/quic-go/http3"
-	M "github.com/sagernet/sing/common/metadata"
 )
 
 type UTLSClientConfig struct {
@@ -53,9 +50,10 @@ type UTLSClientConfig struct {
 	// на каждом соединении выбирается случайный из списка. Используются, только
 	// если clientRandomPrefixSecret не задан.
 	clientRandomPrefixes []RandomPrefix
-	// clientRandomPrefixSecret: если задан, prefix для ClientHello.Random
-	// вычисляется заново в Client() на каждое соединение (см. DeriveRotatingRandomPrefix)
-	// вместо использования статичных clientRandomPrefixes выше.
+	// clientRandomPrefixSecrets: если задан, prefix для ClientHello.Random
+	// вычисляется заново в HandshakeContext/quicConfigWithRandom на каждое
+	// соединение (см. DeriveRotatingRandomPrefixBound) вместо статичных
+	// clientRandomPrefixes выше.
 	clientRandomPrefixSecrets [][]byte
 	clientRandomPrefixLen     int
 	spoof                     string
@@ -383,7 +381,7 @@ func (c *UTLSClientConfig) stdTLSConfig() *tls.Config {
 // под Chrome — заменяет наше старое cloned.ClientHelloID, которого в
 // quic.Config больше нет; ChromeParrot по сути делает то же самое точнее,
 // на уровне самого QUIC, а не только TLS).
-func (c *UTLSClientConfig) quicConfigWithRandom(cfg *quic.Config) *quic.Config {
+func (c *UTLSClientConfig) quicConfigWithRandom(cfg *quic.Config) (*quic.Config, error) {
 	chromeParrot := c.id == utls.HelloChrome_Auto
 	// Не-Chrome фингерпринты, у которых есть ClientHelloSpec, идут через
 	// uTLS-QUIC (UTLSClientHelloID в форке quic-go): браузерный ClientHello
@@ -406,36 +404,22 @@ func (c *UTLSClientConfig) quicConfigWithRandom(cfg *quic.Config) *quic.Config {
 	if len(c.clientRandomPrefixSecrets) > 0 {
 		// Секрет выбирается (если их несколько) на КАЖДЫЙ dial.
 		secret := PickRandomPrefixSecret(c.clientRandomPrefixSecrets)
-		// Ротация: пересчитываем заново на каждый вызов (= каждый реальный
-		// dial). Именно поэтому важно, ГДЕ этот метод вызывается — см.
-		// CreateTransport ниже, замыкание Dial должно звать этот метод
-		// заново на каждое подключение, а не переиспользовать значение,
-		// посчитанное один раз при первом вызове.
 		length := RandomPrefixLenOrDefault(c.clientRandomPrefixLen)
 		if chromeParrot || genericID != nil {
-			// ChromeParrot (и не-Chrome фингерпринты через UTLSClientHelloID) идёт через uTLS (см. newUTLSQUICClient в форке
-			// github.com/neqqz/quic-go), который даёт доступ к
-			// hello.KeyShares ДО отправки ClientHello — тем же способом,
-			// что и TCP-путь выше (utlsALPNWrapper.HandshakeContext),
-			// можно привязать префикс к key_share этого конкретного
-			// handshake вместо одного значения на все клиенты в течение
-			// окна. Обычный (не-ChromeParrot) QUIC-клиент идёт через
-			// голый crypto/tls, у которого такого хука нет (см.
-			// ClientRandomPrefixBind в quic-go/interface.go и
-			// DeriveRotatingRandomPrefix в random_prefix_rotation.go) —
-			// для него остаётся небиндящий вариант в блоке else ниже.
+			// ChromeParrot (и не-Chrome фингерпринты через UTLSClientHelloID) идёт
+			// через uTLS в форке github.com/neqqz/quic-go, который даёт доступ к
+			// hello.KeyShares ДО отправки ClientHello (см. ClientRandomPrefixBind
+			// и DeriveRotatingRandomPrefixBound).
 			bind = func(keyShare []byte) []byte {
 				return DeriveRotatingRandomPrefixBound(secret, length, keyShare)
 			}
 			prefix, mask = nil, nil
 		} else {
-			// shortcut: голый crypto/tls не даёт key_share, а сервер требует
-			// привязанный префикс — без uTLS-фингерпринта QUIC+secret не пройдёт.
-			prefix, mask = nil, nil
+			return nil, E.New("client_random_prefix_secret over QUIC requires a uTLS fingerprint with ClientHelloSpec (e.g. chrome, firefox, safari)")
 		}
 	}
 	if len(prefix) == 0 && bind == nil && !chromeParrot && genericID == nil {
-		return cfg
+		return cfg, nil
 	}
 	cloned := cfg.Clone()
 	if len(prefix) > 0 {
@@ -447,33 +431,23 @@ func (c *UTLSClientConfig) quicConfigWithRandom(cfg *quic.Config) *quic.Config {
 	}
 	cloned.ChromeParrot = chromeParrot
 	cloned.UTLSClientHelloID = genericID
-	return cloned
+	return cloned, nil
 }
 
 func (c *UTLSClientConfig) Dial(ctx context.Context, conn net.PacketConn, addr net.Addr, quicConfig *quic.Config) (*quic.Conn, error) {
-	return quic.Dial(ctx, conn, addr, c.stdTLSConfig(), c.quicConfigWithRandom(quicConfig))
+	cfg, err := c.quicConfigWithRandom(quicConfig)
+	if err != nil {
+		return nil, err
+	}
+	return quic.Dial(ctx, conn, addr, c.stdTLSConfig(), cfg)
 }
 
 func (c *UTLSClientConfig) DialEarly(ctx context.Context, conn net.PacketConn, addr net.Addr, quicConfig *quic.Config) (*quic.Conn, error) {
-	return quic.DialEarly(ctx, conn, addr, c.stdTLSConfig(), c.quicConfigWithRandom(quicConfig))
-}
-
-func (c *UTLSClientConfig) CreateTransport(conn net.PacketConn, quicConnPtr **quic.Conn, serverAddr M.Socksaddr, quicConfig *quic.Config) http.RoundTripper {
-	return &http3.Transport{
-		TLSClientConfig: c.stdTLSConfig(),
-		QUICConfig:      c.quicConfigWithRandom(quicConfig),
-		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, dialCfg *quic.Config) (*quic.Conn, error) {
-			// Пересчитываем заново на КАЖДЫЙ вызов этого замыкания — оно
-			// зовётся http3.Transport'ом на каждое новое QUIC-соединение
-			// за время жизни транспорта (реконнекты, доливка до
-			// multiplex.max_connections), а не один раз. Если бы мы взяли
-			// значение из внешней области видимости (посчитанное один раз
-			// при вызове CreateTransport), все соединения этого транспорта
-			// получили бы один и тот же "случайный" префикс навсегда —
-			// именно то, от чего мы уходим.
-			return quic.DialEarly(ctx, conn, serverAddr.UDPAddr(), tlsCfg, c.quicConfigWithRandom(quicConfig))
-		},
+	cfg, err := c.quicConfigWithRandom(quicConfig)
+	if err != nil {
+		return nil, err
 	}
+	return quic.DialEarly(ctx, conn, addr, c.stdTLSConfig(), cfg)
 }
 
 type utlsConnWrapper struct {
