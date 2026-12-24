@@ -324,7 +324,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		quicConfig := &quic.Config{
 			MaxIdleTimeout:          idleTimeout,
 			KeepAlivePeriod:         h.options.KeepAlivePeriod.Build(),
-			MaxIncomingStreams:      4096,
+			MaxIncomingStreams:      1 << 60,
 			Allow0RTT:               false, // CONNECT не идемпотентен — 0-RTT уязвим к реплею
 			DisablePathMTUDiscovery: h.options.DisablePathMTUDiscovery,
 		}

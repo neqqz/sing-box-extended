@@ -51,7 +51,6 @@
       "health_check": true,
       "quic": true,
       "congestion_controller": "bbr", // bbr, bbr_standard, bbr2, bbr3, bbr_aggressive, bbr_conservative, cubic, reno
-      "cwnd": 32, // currently ignored on QUIC (sing-quic limitation)
       "disable_path_mtu_discovery": false, // QUIC only
       "multiplex": {
         "enabled": true,
