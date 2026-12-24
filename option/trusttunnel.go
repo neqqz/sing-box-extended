@@ -27,7 +27,6 @@ type TrustTunnelInboundOptions struct {
 	FallbackServer               string                     `json:"fallback_server,omitempty"`
 	FallbackSNIPort              uint16                     `json:"fallback_sni_port,omitempty"`
 	AllowedSNI                   []string                   `json:"allowed_sni,omitempty"`
-	UDPPadding                   *TrustTunnelPaddingOptions `json:"udp_padding,omitempty"`
 }
 
 type TrustTunnelUser struct {

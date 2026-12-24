@@ -169,9 +169,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if options.ClientRandomPrefixLen < 0 || options.ClientRandomPrefixLen > 32 {
 		return nil, E.New("client_random_prefix_len: must be between 1 and 32 (or 0 for default 8)")
 	}
-	if err := validateUDPPadding(options.UDPPadding); err != nil {
-		return nil, err
-	}
 	networkList := options.Network.Build()
 	if len(networkList) == 0 {
 		networkList = []string{N.NetworkTCP}
