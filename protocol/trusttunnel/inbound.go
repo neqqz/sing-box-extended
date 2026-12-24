@@ -284,7 +284,11 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	// ── UDP / HTTP3 (QUIC) ─────────────────────────────────────────────
 	if common.Contains(h.network, N.NetworkUDP) {
 		var err error
-		h.http3TLSConfig, err = tls.NewServer(h.ctx, h.logger, common.PtrValueOrDefault(h.options.TLS))
+		// kTLS работает только поверх TCP (H2): на QUIC шифрование идёт в userspace.
+		h3TLSOptions := common.PtrValueOrDefault(h.options.TLS)
+		h3TLSOptions.KernelTx = false
+		h3TLSOptions.KernelRx = false
+		h.http3TLSConfig, err = tls.NewServer(h.ctx, h.logger, h3TLSOptions)
 		if err != nil {
 			return err
 		}
