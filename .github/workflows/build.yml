@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version name"
-        required: true
+        description: "Version name (optional; defaults to VERSION_NAME in clients/android/version.properties)"
+        required: false
         type: string
       build:
         description: "Build type"
@@ -48,12 +48,24 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.12'
+          go-version-file: go.mod
       - name: Check input version
         if: github.event_name == 'workflow_dispatch'
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |-
-          echo "version=${{ inputs.version }}"
-          echo "version=${{ inputs.version }}" >> "$GITHUB_ENV"
+          if [ -n "$INPUT_VERSION" ]; then
+            ver="$INPUT_VERSION"
+          else
+            git submodule update --init clients/android
+            ver="$(grep -E '^VERSION_NAME=' clients/android/version.properties | cut -d= -f2- | tr -d '\r\n ')"
+          fi
+          if [ -z "$ver" ]; then
+            echo "Failed to determine version" >&2
+            exit 1
+          fi
+          echo "version=$ver"
+          echo "version=$ver" >> "$GITHUB_ENV"
       - name: Calculate version
         if: github.event_name != 'workflow_dispatch'
         run: |-
@@ -126,7 +138,7 @@ jobs:
         if: ${{ ! matrix.legacy_win7 }}
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.12'
+          go-version-file: go.mod
       - name: Cache Go for Windows 7
         if: matrix.legacy_win7
         id: cache-go-for-windows7
@@ -486,7 +498,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.12'
+          go-version-file: go.mod
           
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
@@ -600,7 +612,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.12'
+          go-version-file: go.mod
       - name: Setup Android NDK
         id: setup-ndk
         uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
@@ -727,7 +739,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.12'
+          go-version-file: go.mod
 
       # NaiveProxy outbound for the Linux desktop daemon. This mirrors the
       # "glibc" path of the main `build` job as closely as possible — that is
