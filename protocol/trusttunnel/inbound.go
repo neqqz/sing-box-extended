@@ -344,9 +344,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				return tls.MatchAnyRandomPrefix(set.Prefixes, random[:]) && !replay.Seen(random[:])
 			}
 		}
-		timingMin, timingMax, timingPackets := timingRange(h.options.Timing)
-		jitteredUDPConn := obfs.NewJitterPacketConn(udpConn, timingMin, timingMax, timingPackets)
-		quicListener, err := qtls.ListenEarly(jitteredUDPConn, h.http3TLSConfig, quicConfig, qtls.ListenOptions{})
+		quicListener, err := qtls.ListenEarly(udpConn, h.http3TLSConfig, quicConfig, qtls.ListenOptions{})
 		if err != nil {
 			return err
 		}
@@ -354,7 +352,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		scope.Add(quicListener.Close)
 		go func() {
 			_ = h.http3Server.ServeListener(quicListener)
-			_ = jitteredUDPConn.Close()
+			_ = udpConn.Close()
 		}()
 	}
 
@@ -407,7 +405,6 @@ func (h *Inbound) Close() error {
 
 func (h *Inbound) acceptLoop(rawListener net.Listener, checker *obfs.PrefixChecker, handler http.Handler) {
 	var delay time.Duration
-	timingMin, timingMax, timingPackets := timingRange(h.options.Timing)
 	for {
 		rawConn, err := rawListener.Accept()
 		if err != nil {
@@ -438,12 +435,11 @@ func (h *Inbound) acceptLoop(rawListener net.Listener, checker *obfs.PrefixCheck
 					return
 				}
 			}
-			jc := obfs.NewJitterConn(conn, timingMin, timingMax, timingPackets)
-			if !h.trackConn(jc) {
+			if !h.trackConn(conn) {
 				return
 			}
-			defer h.untrackConn(jc)
-			h.serveConn(jc, handler)
+			defer h.untrackConn(conn)
+			h.serveConn(conn, handler)
 		}()
 	}
 }

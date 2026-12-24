@@ -150,7 +150,6 @@ func TestTrustTunnelLoopbackE2E(t *testing.T) {
 		ClientRandomPrefixSecret: badoption.Listable[string]{secret},
 		ClientRandomPrefixLen:    8,
 		AllowedSNI:               []string{"TT.EXAMPLE.TEST"},
-		Timing:                   &option.TrustTunnelTimingOptions{MinMS: 1, MaxMS: 5, Packets: 2},
 	})
 	if err != nil {
 		t.Fatalf("NewInbound: %v", err)
@@ -179,7 +178,6 @@ func TestTrustTunnelLoopbackE2E(t *testing.T) {
 				QUIC:            tc.quic,
 				KeepAlivePeriod: badoption.Duration(10 * time.Second),
 				UDPPadding:      &option.TrustTunnelPaddingOptions{Min: 4, Max: 12},
-				Timing:          &option.TrustTunnelTimingOptions{MinMS: 1, MaxMS: 5, Packets: 2},
 				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
 					TLS: &option.OutboundTLSOptions{
 						Enabled:                    true,

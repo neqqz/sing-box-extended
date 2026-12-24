@@ -18,7 +18,6 @@ import (
 	"github.com/sagernet/sing-box/common/congestion"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/common/xray/utils"
-	"github.com/sagernet/sing-box/transport/trusttunnel/obfs"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -48,9 +47,6 @@ type ClientOptions struct {
 	MaxStreams              int
 	UDPPaddingMin           int
 	UDPPaddingMax           int
-	JitterMinMS             int
-	JitterMaxMS             int
-	JitterPackets           int
 	UserAgent               string
 }
 
@@ -187,11 +183,9 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 			}
 			var conn *quic.Conn
 			if qd, ok := options.TLSConfig.(tls.QUICDialer); ok {
-				pktConn := obfs.NewJitterPacketConn(bufio.NewUnbindPacketConn(udpConn), options.JitterMinMS, options.JitterMaxMS, options.JitterPackets)
-				conn, err = qd.DialEarly(dialCtx, pktConn, udpConn.RemoteAddr(), quicConfig)
+				conn, err = qd.DialEarly(dialCtx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), quicConfig)
 			} else {
-				jConn := obfs.NewJitterConn(udpConn, options.JitterMinMS, options.JitterMaxMS, options.JitterPackets)
-				conn, err = qtls.DialEarly(dialCtx, jConn, options.TLSConfig, quicConfig, nil)
+				conn, err = qtls.DialEarly(dialCtx, udpConn, options.TLSConfig, quicConfig, nil)
 			}
 			if err != nil {
 				_ = udpConn.Close()
