@@ -685,7 +685,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.gradle
-          key: gradle-${{ hashFiles('**/*.gradle') }}
+          key: gradle-v2-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle/libs.versions.toml', '**/gradle/wrapper/gradle-wrapper.properties') }}
       - name: Update version
         if: github.event_name == 'workflow_dispatch'
         run: |-
