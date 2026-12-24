@@ -11,17 +11,15 @@ on:
         description: "Build type"
         required: true
         type: choice
-        default: "Android"
+        default: "All"
         options:
           - All
           - Binary
           - Android
           - Desktop
-  #push:
-    #branches:
-      #- stable
-      #- testing
-      #- unstable
+  push:
+    branches:
+      - extended
 
 permissions:
   contents: read
@@ -50,7 +48,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Check input version
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |-
@@ -67,7 +65,7 @@ jobs:
           echo "version=$ver"
           echo "version=$ver" >> "$GITHUB_ENV"
       - name: Calculate version
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name != 'workflow_dispatch' && github.event_name != 'push'
         run: |-
           go run -v ./cmd/internal/read_tag --ci --nightly
       - name: Set outputs
@@ -719,7 +717,7 @@ jobs:
 
   build_desktop:
     name: Build Desktop
-    if: github.event_name == 'workflow_dispatch' && (inputs.build == 'All' || inputs.build == 'Desktop')
+    if: github.event_name != 'workflow_dispatch' || inputs.build == 'All' || inputs.build == 'Desktop'
     runs-on: ${{ matrix.os }}
     needs:
       - calculate_version
