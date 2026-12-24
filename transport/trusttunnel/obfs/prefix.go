@@ -28,12 +28,8 @@ const (
 	// maxClientHelloCapture bounds how much of the stream we buffer while
 	// trying to extract SNI for the fallback path — real ClientHellos
 	// (even with a full uTLS Chrome extension set) are well under this.
-	maxClientHelloCapture = 8 << 10 // 8 KiB
-	maxPendingChecks      = 1024
-	// maxPendingChecksPerIP: one source (a scanner) must not fill matchSem and
-	// starve everyone else. Kept generous because CGNAT shares one IP.
-	maxPendingChecksPerIP = 64
-	selfLoopLookupTimeout = 2 * time.Second
+	maxClientHelloCapture  = 8 << 10 // 8 KiB
+	selfLoopLookupTimeout  = 2 * time.Second
 	maxFallbackRelays      = 256
 	maxFallbackRelaysPerIP = 32
 	fallbackRelayLifetime  = 60 * time.Second
@@ -73,13 +69,10 @@ type PrefixChecker struct {
 	fallback     string // static "host:port" fallback, used when SNI can't be extracted
 	fallbackPort string // port to pair with the extracted SNI when dialing
 	ownPort      string // our own listening port, used to detect self-loops
-	logger       logger.ContextLogger
-	matchSem     chan struct{} // bounds connections being peeked (pre-auth, unauthenticated)
-	pendingMtx   sync.Mutex
-	pendingByIP  map[netip.Addr]int
-	relaySem     chan struct{} // bounds concurrent fallback relays
-	relayMtx     sync.Mutex
-	relayByIP    map[netip.Addr]int
+	logger    logger.ContextLogger
+	relaySem  chan struct{} // bounds concurrent fallback relays
+	relayMtx  sync.Mutex
+	relayByIP map[netip.Addr]int
 }
 
 // NewPrefixChecker returns nil when provider is nil (check disabled).
@@ -105,8 +98,6 @@ func NewPrefixChecker(addr net.Addr, provider sboxtls.RandomPrefixProvider, pref
 		fallbackPort: resolveFallbackPort(fallback, fallbackSNIPort),
 		ownPort:      ownPort,
 		logger:       log,
-		matchSem:     make(chan struct{}, maxPendingChecks),
-		pendingByIP:  make(map[netip.Addr]int),
 		relaySem:     make(chan struct{}, maxFallbackRelays),
 		relayByIP:    make(map[netip.Addr]int),
 	}
@@ -142,41 +133,6 @@ func remoteIP(conn net.Conn) netip.Addr {
 		return ap.Addr().Unmap()
 	}
 	return netip.Addr{}
-}
-
-// acquirePending takes a global and a per-source slot for the pre-auth peek.
-func (l *PrefixChecker) acquirePending(conn net.Conn) (netip.Addr, func(), bool) {
-	ip := remoteIP(conn)
-	if ip.IsValid() {
-		l.pendingMtx.Lock()
-		if l.pendingByIP[ip] >= maxPendingChecksPerIP {
-			l.pendingMtx.Unlock()
-			return ip, nil, false
-		}
-		l.pendingByIP[ip]++
-		l.pendingMtx.Unlock()
-	}
-	select {
-	case l.matchSem <- struct{}{}:
-	default:
-		l.releaseIP(ip)
-		return ip, nil, false
-	}
-	return ip, func() {
-		<-l.matchSem
-		l.releaseIP(ip)
-	}, true
-}
-
-func (l *PrefixChecker) releaseIP(ip netip.Addr) {
-	if !ip.IsValid() {
-		return
-	}
-	l.pendingMtx.Lock()
-	if l.pendingByIP[ip]--; l.pendingByIP[ip] <= 0 {
-		delete(l.pendingByIP, ip)
-	}
-	l.pendingMtx.Unlock()
 }
 
 // acquireRelay takes a global and per-source slot for fallback relaying.
@@ -228,20 +184,7 @@ const (
 // true on a match. Otherwise it consumes conn itself (drop, or relay to the
 // fallback until it ends) and returns false.
 func (l *PrefixChecker) Check(conn net.Conn) (net.Conn, bool) {
-	_, release, ok := l.acquirePending(conn)
-	if !ok {
-		conn.Close()
-		return nil, false
-	}
-	var released bool
-	defer func() {
-		if !released {
-			release()
-		}
-	}()
 	peeked, result := l.checkRandom(conn)
-	released = true
-	release()
 	switch result {
 	case peekMatched:
 		return &peekedConn{Conn: conn, buf: peeked}, true
