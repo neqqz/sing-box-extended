@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	N "github.com/sagernet/sing/common/network"
@@ -95,6 +96,7 @@ type httpConn struct {
 	localAddr  net.Addr
 	done       chan struct{}
 	doneOnce   sync.Once
+	closing    atomic.Bool
 	closed     bool
 	mtx        sync.Mutex
 }
@@ -130,9 +132,10 @@ func (h *httpConn) waitCreated() error {
 func (h *httpConn) Close() error {
 	// Record ErrClosed before cancelling, so the request goroutine cannot win
 	// with context.Canceled. Cancel before locking: a Write blocked on peer flow
-	// control holds h.mtx, and only aborting the request unblocks it.
+	// control holds h.mtx, and only aborting the request / expiring its write
+	// deadline unblocks it.
 	h.setup(nil, net.ErrClosed)
-	if h.cancelFn != nil {
+	if h.closing.CompareAndSwap(false, true) && h.cancelFn != nil {
 		h.cancelFn()
 	}
 	var body io.ReadCloser

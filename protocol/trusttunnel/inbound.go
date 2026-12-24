@@ -274,6 +274,10 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			MaxUploadBufferPerStream:     8 << 20,  // 8 MB
 			MaxUploadBufferPerConnection: 16 << 20, // 16 MB
 		}
+		if h.options.KeepAlivePeriod > 0 {
+			h.h2Server.ReadIdleTimeout = h.options.KeepAlivePeriod.Build()
+			h.h2Server.PingTimeout = 15 * time.Second
+		}
 		go h.acceptLoop(rawListener, prefixChecker, h.service)
 	}
 

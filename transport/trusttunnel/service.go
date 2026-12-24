@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
@@ -161,10 +162,15 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		done := make(chan struct{})
 		conn := &serverPacketConn{
 			httpConn: httpConn{
-				writer:     writer,
-				flusher:    flusher,
-				created:    make(chan struct{}),
-				done:       done,
+				writer:  writer,
+				flusher: flusher,
+				created: make(chan struct{}),
+				done:    done,
+				cancelFn: func() {
+					// Unblock a ResponseWriter.Write stalled on peer flow control
+					// so Close()/UpdateUsers() cannot deadlock on h.mtx.
+					_ = http.NewResponseController(writer).SetWriteDeadline(time.Now())
+				},
 				remoteAddr: parseRemoteAddr(request.RemoteAddr),
 				localAddr:  parseLocalAddr(request),
 			},
@@ -227,10 +233,13 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		done := make(chan struct{})
 		conn := &tcpConn{
 			httpConn: httpConn{
-				writer:     writer,
-				flusher:    flusher,
-				created:    make(chan struct{}),
-				done:       done,
+				writer:  writer,
+				flusher: flusher,
+				created: make(chan struct{}),
+				done:    done,
+				cancelFn: func() {
+					_ = http.NewResponseController(writer).SetWriteDeadline(time.Now())
+				},
 				remoteAddr: parseRemoteAddr(request.RemoteAddr),
 				localAddr:  parseLocalAddr(request),
 			},

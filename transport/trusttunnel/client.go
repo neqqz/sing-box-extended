@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -218,17 +219,29 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 				return options.Dialer.DialContext(ctx, network, client.server)
 			}
 		}
-		client.roundTripper = &http2.Transport{
+		h2Transport := &http2.Transport{
 			DialTLSContext: dialTLSContext,
 			AllowHTTP:      true,
 		}
+		if options.KeepAlivePeriod > 0 {
+			h2Transport.ReadIdleTimeout = options.KeepAlivePeriod
+			h2Transport.PingTimeout = 15 * time.Second
+		}
+		client.roundTripper = h2Transport
 	}
 	return client, nil
 }
 
+func nextHealthCheckInterval() time.Duration {
+	// Jitter ±25% around DefaultHealthCheckTimeout to avoid a rigid 7s beacon.
+	base := DefaultHealthCheckTimeout
+	jitterRange := int64(base / 2) // [-25%, +25%]
+	return base - base/4 + time.Duration(rand.Int64N(jitterRange+1))
+}
+
 func (c *Client) start() {
 	if c.healthCheck {
-		timer := time.NewTimer(DefaultHealthCheckTimeout)
+		timer := time.NewTimer(nextHealthCheckInterval())
 		c.healthCheckTimer.Store(timer)
 		go c.loopHealthCheck(timer)
 	}
@@ -254,7 +267,7 @@ func (c *Client) loopHealthCheck(timer *time.Timer) {
 
 func (c *Client) resetHealthCheckTimer() {
 	if timer := c.healthCheckTimer.Load(); timer != nil {
-		timer.Reset(DefaultHealthCheckTimeout)
+		timer.Reset(nextHealthCheckInterval())
 	}
 }
 
