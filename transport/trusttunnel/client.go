@@ -213,15 +213,15 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 				return options.Dialer.DialContext(ctx, network, client.server)
 			}
 		}
-		readIdleTimeout := options.KeepAlivePeriod
-		if readIdleTimeout <= 0 {
-			readIdleTimeout = DefaultKeepAlivePeriod
-		}
 		h2Transport := &http2.Transport{
-			DialTLSContext:  dialTLSContext,
-			AllowHTTP:       true,
-			ReadIdleTimeout: readIdleTimeout,
-			PingTimeout:     DefaultHealthCheckTimeout,
+			DialTLSContext: dialTLSContext,
+			AllowHTTP:      true,
+		}
+		// By default, rely on common/dialer's TCP keepalive (5m/75s, same as VLESS)
+		// instead of sending periodic H2 PING frames that wake mobile radios.
+		if options.KeepAlivePeriod > 0 {
+			h2Transport.ReadIdleTimeout = options.KeepAlivePeriod
+			h2Transport.PingTimeout = DefaultHealthCheckTimeout
 		}
 		client.roundTripper = h2Transport
 	}

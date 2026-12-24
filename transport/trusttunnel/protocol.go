@@ -24,7 +24,6 @@ const (
 	ICMPMagicAddress          = "_icmp"
 	DefaultHealthCheckTimeout = 7 * time.Second
 	DefaultSessionTimeout     = 30 * time.Second
-	DefaultKeepAlivePeriod    = 30 * time.Second
 
 	AuthBasicPrefix = "Basic "
 
