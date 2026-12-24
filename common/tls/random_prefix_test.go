@@ -2,9 +2,15 @@ package tls
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/option"
 )
 
 type noopPrefixLogger struct{}
@@ -115,5 +121,100 @@ func TestReplayCache(t *testing.T) {
 	r[0] = 0x43
 	if c.Seen(r[:]) {
 		t.Fatal("distinct random should return false")
+	}
+}
+
+func TestUTLSStdTLSConfigPreservesSecurityFields(t *testing.T) {
+	hash := sha256.Sum256([]byte("test-key"))
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// 1. certificate_public_key_sha256 must keep VerifyPeerCertificate on QUIC.
+	cfg, err := NewUTLSClient(context.Background(), nil, "example.com", option.OutboundTLSOptions{
+		Enabled:                     true,
+		ServerName:                  "example.com",
+		CertificatePublicKeySHA256:  [][]byte{hash[:]},
+		DisableSNI:                  true,
+		CipherSuites:                []string{"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+		UTLS:                        &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome"},
+	})
+	if err != nil {
+		t.Fatalf("NewUTLSClient (pin): %v", err)
+	}
+	uCfg := cfg.(*UTLSClientConfig)
+	uCfg.config.Time = func() time.Time { return now }
+	uCfg.config.EncryptedClientHelloConfigList = []byte{1, 2, 3}
+	stdCfg := uCfg.stdTLSConfig()
+	if !stdCfg.InsecureSkipVerify {
+		t.Fatal("expected InsecureSkipVerify=true for pubkey pinning")
+	}
+	if stdCfg.VerifyPeerCertificate == nil {
+		t.Fatal("VerifyPeerCertificate must not be dropped by stdTLSConfig")
+	}
+	if stdCfg.VerifyConnection != nil {
+		t.Fatal("disable_sni CA VerifyConnection must not break pubkey-pinned self-signed certs")
+	}
+	if stdCfg.Time == nil || !stdCfg.Time().Equal(now) {
+		t.Fatal("Time func must be copied by stdTLSConfig")
+	}
+	if len(stdCfg.CipherSuites) != 1 {
+		t.Fatalf("CipherSuites len = %d, want 1", len(stdCfg.CipherSuites))
+	}
+	if !bytes.Equal(stdCfg.EncryptedClientHelloConfigList, []byte{1, 2, 3}) {
+		t.Fatal("EncryptedClientHelloConfigList must be copied by stdTLSConfig")
+	}
+
+	// 2. disable_sni without pinning must install VerifyConnection.
+	cfg2, err := NewUTLSClient(context.Background(), nil, "example.com", option.OutboundTLSOptions{
+		Enabled:    true,
+		ServerName: "example.com",
+		DisableSNI: true,
+		UTLS:       &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome"},
+	})
+	if err != nil {
+		t.Fatalf("NewUTLSClient (disable_sni): %v", err)
+	}
+	stdCfg2 := cfg2.(*UTLSClientConfig).stdTLSConfig()
+	if stdCfg2.ServerName != "" {
+		t.Fatalf("expected empty SNI ServerName, got %q", stdCfg2.ServerName)
+	}
+	if stdCfg2.VerifyConnection == nil {
+		t.Fatal("expected VerifyConnection to be set when disable_sni=true")
+	}
+	if err := stdCfg2.VerifyConnection(tls.ConnectionState{}); err == nil {
+		t.Fatal("expected error for empty PeerCertificates")
+	}
+
+	// 3. Invalid client_random_prefix_len must be rejected.
+	for _, badLen := range []int{-1, 33} {
+		if _, err := NewUTLSClient(context.Background(), nil, "example.com", option.OutboundTLSOptions{
+			Enabled:               true,
+			ServerName:            "example.com",
+			ClientRandomPrefixLen: badLen,
+			UTLS:                  &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome"},
+		}); err == nil {
+			t.Fatalf("expected error for client_random_prefix_len=%d", badLen)
+		}
+	}
+}
+
+func TestSTDClientDisableSNIWithCertDomain(t *testing.T) {
+	cfg, err := NewSTDClient(context.Background(), nil, "sni.example.com", option.OutboundTLSOptions{
+		Enabled:    true,
+		ServerName: "sni.example.com",
+		CertDomain: "cert.example.com",
+		DisableSNI: true,
+	})
+	if err != nil {
+		t.Fatalf("NewSTDClient: %v", err)
+	}
+	stdCfg := cfg.(*STDClientConfig)
+	if stdCfg.certDomain != "cert.example.com" {
+		t.Fatalf("certDomain = %q, want cert.example.com", stdCfg.certDomain)
+	}
+	if stdCfg.config.ServerName != "" {
+		t.Fatalf("expected empty SNI ServerName, got %q", stdCfg.config.ServerName)
+	}
+	if stdCfg.config.VerifyConnection == nil {
+		t.Fatal("expected VerifyConnection to be set")
 	}
 }

@@ -3,9 +3,9 @@ package trusttunnel
 import (
 	"context"
 	"encoding/base64"
-
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -33,8 +33,6 @@ type ServiceOptions struct {
 	Logger          logger.ContextLogger
 	Handler         Handler
 	FallbackHandler http.Handler
-	UDPPaddingMin   int
-	UDPPaddingMax   int
 }
 
 type Service struct {
@@ -45,8 +43,6 @@ type Service struct {
 	handler         Handler
 	conns           map[string]map[io.Closer]struct{}
 	fallbackHandler http.Handler
-	udpPaddingMin   int
-	udpPaddingMax   int
 	closed          bool
 
 	mu sync.RWMutex
@@ -60,24 +56,23 @@ func NewService(options ServiceOptions) *Service {
 		authUsers:       make(map[string]string),
 		conns:           make(map[string]map[io.Closer]struct{}),
 		fallbackHandler: options.FallbackHandler,
-		udpPaddingMin:   options.UDPPaddingMin,
-		udpPaddingMax:   options.UDPPaddingMax,
 	}
 	return s
 }
 
 func (s *Service) UpdateUsers(users map[string]string) {
-	authUsers := make(map[string]string, len(users))
-	for username, password := range users {
+	clonedUsers := maps.Clone(users)
+	authUsers := make(map[string]string, len(clonedUsers))
+	for username, password := range clonedUsers {
 		authUsers[base64.StdEncoding.EncodeToString([]byte(username+":"+password))] = username
 	}
 	s.mu.Lock()
 	oldUsers := s.users
-	s.users = users
+	s.users = clonedUsers
 	s.authUsers = authUsers
 	var closedConns []io.Closer
 	for user, conns := range s.conns {
-		if pass, exists := users[user]; !exists || pass != oldUsers[user] {
+		if pass, exists := clonedUsers[user]; !exists || pass != oldUsers[user] {
 			for conn := range conns {
 				closedConns = append(closedConns, conn)
 			}
@@ -162,11 +157,7 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	}
 	switch targetHost {
 	case UDPMagicAddress:
-		writer.WriteHeader(http.StatusOK)
 		flusher, isFlusher := writer.(http.Flusher)
-		if isFlusher {
-			flusher.Flush()
-		}
 		done := make(chan struct{})
 		conn := &serverPacketConn{
 			httpConn: httpConn{
@@ -182,6 +173,10 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		if !s.trackConn(username, conn) {
 			_ = conn.Close()
 			return
+		}
+		writer.WriteHeader(http.StatusOK)
+		if isFlusher {
+			flusher.Flush()
 		}
 		closeOnCancel(request.Context(), conn, done)
 		firstPacket := buf.NewPacket()
@@ -222,11 +217,13 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusNotImplemented)
 		_ = request.Body.Close()
 	default:
-		writer.WriteHeader(http.StatusOK)
-		flusher, isFlusher := writer.(http.Flusher)
-		if isFlusher {
-			flusher.Flush()
+		destination := M.ParseSocksaddr(request.Host).Unwrap()
+		if !destination.IsValid() {
+			http.NotFound(writer, request)
+			s.badRequest(request.Context(), request, E.New("invalid CONNECT host: ", request.Host))
+			return
 		}
+		flusher, isFlusher := writer.(http.Flusher)
 		done := make(chan struct{})
 		conn := &tcpConn{
 			httpConn: httpConn{
@@ -243,11 +240,15 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			_ = conn.Close()
 			return
 		}
+		writer.WriteHeader(http.StatusOK)
+		if isFlusher {
+			flusher.Flush()
+		}
 		closeOnCancel(request.Context(), conn, done)
 		if err := s.handler.NewConnection(ctx, conn, M.Metadata{
 			Protocol:    "trusttunnel",
 			Source:      M.ParseSocksaddr(request.RemoteAddr),
-			Destination: M.ParseSocksaddr(request.Host).Unwrap(),
+			Destination: destination,
 		}); err != nil {
 			_ = conn.Close()
 			s.untrackConn(username, conn)

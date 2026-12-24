@@ -26,6 +26,7 @@ type STDClientConfig struct {
 	ctx                   context.Context
 	config                *tls.Config
 	serverName            string
+	certDomain            string
 	disableSNI            bool
 	verifyServerName      bool
 	handshakeTimeout      time.Duration
@@ -45,7 +46,11 @@ func (c *STDClientConfig) SetServerName(serverName string) {
 	if c.disableSNI {
 		c.config.ServerName = ""
 		if c.verifyServerName {
-			c.config.VerifyConnection = verifyConnection(c.config.RootCAs, c.config.Time, serverName)
+			verifyName := serverName
+			if c.certDomain != "" {
+				verifyName = c.certDomain
+			}
+			c.config.VerifyConnection = verifyConnection(c.config.RootCAs, c.config.Time, verifyName)
 		} else {
 			c.config.VerifyConnection = nil
 		}
@@ -90,6 +95,7 @@ func (c *STDClientConfig) Clone() Config {
 		ctx:                   c.ctx,
 		config:                c.config.Clone(),
 		serverName:            c.serverName,
+		certDomain:            c.certDomain,
 		disableSNI:            c.disableSNI,
 		verifyServerName:      c.verifyServerName,
 		handshakeTimeout:      c.handshakeTimeout,
@@ -131,30 +137,12 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 	tlsConfig.RootCAs = adapter.RootPoolFromContext(ctx)
 	if options.Insecure {
 		tlsConfig.InsecureSkipVerify = options.Insecure
-	} else if options.DisableSNI {
-		tlsConfig.InsecureSkipVerify = true
-		tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) == 0 {
-				return E.New("tls: no peer certificates")
-			}
-			verifyOptions := x509.VerifyOptions{
-				Roots:         tlsConfig.RootCAs,
-				DNSName:       serverName,
-				Intermediates: x509.NewCertPool(),
-			}
-			for _, cert := range state.PeerCertificates[1:] {
-				verifyOptions.Intermediates.AddCert(cert)
-			}
-			if tlsConfig.Time != nil {
-				verifyOptions.CurrentTime = tlsConfig.Time()
-			}
-			_, err := state.PeerCertificates[0].Verify(verifyOptions)
-			return err
+	} else if options.DisableSNI || options.CertDomain != "" {
+		// cert_domain: SNI шлём server_name (если не disable_sni), cert верифицируем по cert_domain.
+		verifyName := serverName
+		if options.CertDomain != "" {
+			verifyName = options.CertDomain
 		}
-	} else if options.CertDomain != "" {
-		// cert_domain: SNI шлём server_name, cert верифицируем по cert_domain.
-		// Нужно когда сервер отдаёт сертификат для одного домена, а SNI другой.
-		certDomain := options.CertDomain
 		tlsConfig.InsecureSkipVerify = true
 		tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
 			if len(state.PeerCertificates) == 0 {
@@ -162,7 +150,7 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 			}
 			verifyOptions := x509.VerifyOptions{
 				Roots:         tlsConfig.RootCAs,
-				DNSName:       certDomain,
+				DNSName:       verifyName,
 				Intermediates: x509.NewCertPool(),
 			}
 			for _, cert := range state.PeerCertificates[1:] {
@@ -276,6 +264,7 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 		ctx:                   ctx,
 		config:                &tlsConfig,
 		serverName:            serverName,
+		certDomain:            options.CertDomain,
 		disableSNI:            options.DisableSNI,
 		verifyServerName:      options.DisableSNI && !options.Insecure,
 		handshakeTimeout:      handshakeTimeout,

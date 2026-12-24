@@ -278,6 +278,7 @@ func (c *Client) roundTrip(ctx context.Context, request *http.Request, conn *htt
 			conn.setup(nil, err)
 			if isFatalTransportError(err) {
 				c.cancel()
+				go func() { _ = c.Close() }()
 			}
 		} else if response.StatusCode != http.StatusOK {
 			_ = response.Body.Close()
@@ -313,6 +314,10 @@ func isFatalTransportError(err error) bool {
 	}
 	var quicStreamErr *quic.StreamError
 	if errors.As(err, &quicStreamErr) {
+		return false
+	}
+	var quicIdleErr *quic.IdleTimeoutError
+	if errors.As(err, &quicIdleErr) {
 		return false
 	}
 	return true

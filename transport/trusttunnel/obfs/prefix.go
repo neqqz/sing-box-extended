@@ -34,9 +34,25 @@ const (
 	// starve everyone else. Kept generous because CGNAT shares one IP.
 	maxPendingChecksPerIP = 64
 	selfLoopLookupTimeout = 2 * time.Second
-	maxFallbackRelays     = 256
-	fallbackRelayLifetime = 60 * time.Second
+	maxFallbackRelays      = 256
+	maxFallbackRelaysPerIP = 32
+	fallbackRelayLifetime  = 60 * time.Second
 )
+
+var extraNonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),      // treated as loopback on Linux
+	netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 CGNAT / Cloud metadata
+	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),   // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),  // RFC 2544 Benchmark / FakeIP
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"), // TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),    // Reserved
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use prefix
+	netip.MustParsePrefix("100::/64"),       // Discard-Only
+	netip.MustParsePrefix("2001:db8::/32"),  // Documentation
+}
 
 // PrefixChecker validates the TLS ClientHello.Random prefix of a new TCP
 // connection BEFORE it reaches the TLS layer. If the prefix doesn't match but
@@ -62,12 +78,18 @@ type PrefixChecker struct {
 	pendingMtx   sync.Mutex
 	pendingByIP  map[netip.Addr]int
 	relaySem     chan struct{} // bounds concurrent fallback relays
+	relayMtx     sync.Mutex
+	relayByIP    map[netip.Addr]int
 }
 
 // NewPrefixChecker returns nil when provider is nil (check disabled).
-func NewPrefixChecker(addr net.Addr, provider sboxtls.RandomPrefixProvider, prefixLen int, fallback string, fallbackSNIPort int, log logger.ContextLogger) *PrefixChecker {
+// If replay is nil, a fresh ReplayCache is created.
+func NewPrefixChecker(addr net.Addr, provider sboxtls.RandomPrefixProvider, prefixLen int, fallback string, fallbackSNIPort int, replay *sboxtls.ReplayCache, log logger.ContextLogger) *PrefixChecker {
 	if provider == nil {
 		return nil
+	}
+	if replay == nil {
+		replay = sboxtls.NewReplayCache()
 	}
 	ownPort := ""
 	if addr != nil {
@@ -78,7 +100,7 @@ func NewPrefixChecker(addr net.Addr, provider sboxtls.RandomPrefixProvider, pref
 	return &PrefixChecker{
 		provider:     provider,
 		prefixLen:    prefixLen,
-		replay:       sboxtls.NewReplayCache(),
+		replay:       replay,
 		fallback:     fallback,
 		fallbackPort: resolveFallbackPort(fallback, fallbackSNIPort),
 		ownPort:      ownPort,
@@ -86,6 +108,7 @@ func NewPrefixChecker(addr net.Addr, provider sboxtls.RandomPrefixProvider, pref
 		matchSem:     make(chan struct{}, maxPendingChecks),
 		pendingByIP:  make(map[netip.Addr]int),
 		relaySem:     make(chan struct{}, maxFallbackRelays),
+		relayByIP:    make(map[netip.Addr]int),
 	}
 }
 
@@ -106,12 +129,24 @@ func resolveFallbackPort(fallback string, sniPort int) string {
 	return "443"
 }
 
+// remoteIP returns the normalized remote IP if available.
+func remoteIP(conn net.Conn) netip.Addr {
+	if conn == nil {
+		return netip.Addr{}
+	}
+	ra := conn.RemoteAddr()
+	if ra == nil {
+		return netip.Addr{}
+	}
+	if ap, err := netip.ParseAddrPort(ra.String()); err == nil {
+		return ap.Addr().Unmap()
+	}
+	return netip.Addr{}
+}
+
 // acquirePending takes a global and a per-source slot for the pre-auth peek.
 func (l *PrefixChecker) acquirePending(conn net.Conn) (netip.Addr, func(), bool) {
-	var ip netip.Addr
-	if ap, err := netip.ParseAddrPort(conn.RemoteAddr().String()); err == nil {
-		ip = ap.Addr().Unmap()
-	}
+	ip := remoteIP(conn)
 	if ip.IsValid() {
 		l.pendingMtx.Lock()
 		if l.pendingByIP[ip] >= maxPendingChecksPerIP {
@@ -142,6 +177,41 @@ func (l *PrefixChecker) releaseIP(ip netip.Addr) {
 		delete(l.pendingByIP, ip)
 	}
 	l.pendingMtx.Unlock()
+}
+
+// acquireRelay takes a global and per-source slot for fallback relaying.
+func (l *PrefixChecker) acquireRelay(conn net.Conn) (func(), bool) {
+	ip := remoteIP(conn)
+	if ip.IsValid() {
+		l.relayMtx.Lock()
+		if l.relayByIP[ip] >= maxFallbackRelaysPerIP {
+			l.relayMtx.Unlock()
+			return nil, false
+		}
+		l.relayByIP[ip]++
+		l.relayMtx.Unlock()
+	}
+	select {
+	case l.relaySem <- struct{}{}:
+	default:
+		l.releaseRelayIP(ip)
+		return nil, false
+	}
+	return func() {
+		<-l.relaySem
+		l.releaseRelayIP(ip)
+	}, true
+}
+
+func (l *PrefixChecker) releaseRelayIP(ip netip.Addr) {
+	if !ip.IsValid() {
+		return
+	}
+	l.relayMtx.Lock()
+	if l.relayByIP[ip]--; l.relayByIP[ip] <= 0 {
+		delete(l.relayByIP, ip)
+	}
+	l.relayMtx.Unlock()
 }
 
 // peekResult is the outcome of inspecting the first bytes of a new connection.
@@ -274,7 +344,7 @@ func readFullClientHello(conn net.Conn) (wire, logical []byte, ok bool) {
 		}
 		wireBuf.Write(header[:])
 
-		if header[0] != 0x16 { // content_type = Handshake
+		if header[0] != 0x16 || header[1] != 0x03 { // content_type = Handshake, TLS major version 3
 			return wireBuf.Bytes(), nil, false
 		}
 		recordLen := int(header[3])<<8 | int(header[4])
@@ -430,12 +500,11 @@ func extractKeyShareFromClientHelloBody(body []byte) ([]byte, bool) {
 func (l *PrefixChecker) relayToFallback(conn net.Conn, peeked []byte) {
 	defer conn.Close()
 
-	select {
-	case l.relaySem <- struct{}{}:
-		defer func() { <-l.relaySem }()
-	default:
+	releaseRelay, ok := l.acquireRelay(conn)
+	if !ok {
 		return
 	}
+	defer releaseRelay()
 	_ = conn.SetDeadline(time.Now().Add(fallbackRelayLifetime))
 
 	captured, sni := l.captureClientHelloSNI(conn, peeked)
@@ -527,18 +596,8 @@ func publicOnly(_, address string, _ syscall.RawConn) error {
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
 		return errors.New("non-public fallback target")
 	}
-	if ip.Is4() {
-		a4 := ip.As4()
-		// 0.0.0.0/8 is treated as loopback by Linux kernel
-		if a4[0] == 0 {
-			return errors.New("non-public fallback target")
-		}
-		// 100.64.0.0/10 (RFC 6598 CGNAT / Cloud metadata)
-		if a4[0] == 100 && (a4[1]&0xc0) == 64 {
-			return errors.New("non-public fallback target")
-		}
-		// 198.18.0.0/15 (RFC 2544 Benchmark / FakeIP)
-		if a4[0] == 198 && (a4[1]&0xfe) == 18 {
+	for _, p := range extraNonPublicPrefixes {
+		if p.Contains(ip) {
 			return errors.New("non-public fallback target")
 		}
 	}

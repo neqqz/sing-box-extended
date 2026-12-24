@@ -68,7 +68,12 @@ func checkSNI(allowed []string, sni string) bool {
 	if len(allowed) == 0 {
 		return true
 	}
-	return common.Contains(allowed, sni)
+	for _, a := range allowed {
+		if strings.EqualFold(a, sni) {
+			return true
+		}
+	}
+	return false
 }
 
 // sniMiddleware отклоняет запросы, SNI которых не входит в allowedSNI.
@@ -129,6 +134,9 @@ type Inbound struct {
 	randomReloader  *tls.RandomPrefixReloader
 	randomCancel    context.CancelFunc
 	randomPrefixLen int
+	// Общий ReplayCache для TCP (PrefixChecker) и QUIC (ServerClientRandomVerify),
+	// чтобы перехваченный ClientHello.Random нельзя было проиграть на другом транспорте.
+	replayCache *tls.ReplayCache
 	// conns — принятые TCP-соединения, прошедшие prefix-check: Close обязан их
 	// закрыть, иначе h2Server.ServeConn (блокируется на всю жизнь соединения)
 	// и записи в ResponseWriter переживают остановку inbound.
@@ -158,6 +166,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			return nil, err
 		}
 	}
+	if options.ClientRandomPrefixLen < 0 || options.ClientRandomPrefixLen > 32 {
+		return nil, E.New("client_random_prefix_len: must be between 1 and 32 (or 0 for default 8)")
+	}
 	if err := validateUDPPadding(options.UDPPadding); err != nil {
 		return nil, err
 	}
@@ -179,8 +190,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}),
 		randomReloader:  randomReloader,
 		randomPrefixLen: options.ClientRandomPrefixLen,
+		replayCache:     tls.NewReplayCache(),
 	}
-	udpPaddingMin, udpPaddingMax := paddingRange(options.UDPPadding)
 	fallbackHandler := createFallbackHandler(options.FallbackServer)
 	h.fallbackHandler = fallbackHandler
 	service := trusttunnel.NewService(trusttunnel.ServiceOptions{
@@ -188,8 +199,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		Logger:          logger,
 		Handler:         (*inboundHandler)(h),
 		FallbackHandler: fallbackHandler,
-		UDPPaddingMin:   udpPaddingMin,
-		UDPPaddingMax:   udpPaddingMax,
 	})
 	userMap := make(map[string]string, len(options.Users))
 	for _, u := range options.Users {
@@ -230,11 +239,16 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err != nil {
 			return err
 		}
-		if len(h.httpTLSConfig.NextProtos()) == 0 {
-			h.httpTLSConfig.SetNextProtos([]string{http2.NextProtoTLS})
-		} else if !common.Contains(h.httpTLSConfig.NextProtos(), http2.NextProtoTLS) {
-			h.httpTLSConfig.SetNextProtos(append([]string{http2.NextProtoTLS}, h.httpTLSConfig.NextProtos()...))
+		// Не анонсируем QUIC-протокол "h3" на TCP-листенере.
+		tcpProtos := common.Filter(h.httpTLSConfig.NextProtos(), func(p string) bool {
+			return p != "h3"
+		})
+		if len(tcpProtos) == 0 {
+			tcpProtos = []string{http2.NextProtoTLS}
+		} else if !common.Contains(tcpProtos, http2.NextProtoTLS) {
+			tcpProtos = append([]string{http2.NextProtoTLS}, tcpProtos...)
 		}
+		h.httpTLSConfig.SetNextProtos(tcpProtos)
 
 		rawListener, err := h.listener.ListenTCP()
 		if err != nil {
@@ -245,14 +259,18 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if h.randomReloader != nil {
 			randomProvider = h.randomReloader
 		}
-		prefixChecker := obfs.NewPrefixChecker(rawListener.Addr(), randomProvider, h.options.ClientRandomPrefixLen, h.options.FallbackServer, int(h.options.FallbackSNIPort), h.logger)
+		prefixChecker := obfs.NewPrefixChecker(rawListener.Addr(), randomProvider, h.options.ClientRandomPrefixLen, h.options.FallbackServer, int(h.options.FallbackSNIPort), h.replayCache, h.logger)
 		if err = h.httpTLSConfig.Start(); err != nil {
 			_ = rawListener.Close()
 			return err
 		}
 
+		h2IdleTimeout := 20 * time.Second
+		if h.options.IdleTimeout > 0 {
+			h2IdleTimeout = h.options.IdleTimeout.Build()
+		}
 		h.h2Server = &http2.Server{
-			IdleTimeout:                  20 * time.Second,
+			IdleTimeout:                  h2IdleTimeout,
 			MaxUploadBufferPerStream:     8 << 20,  // 8 MB
 			MaxUploadBufferPerConnection: 16 << 20, // 16 MB
 		}
@@ -298,13 +316,13 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			MaxIdleTimeout:          idleTimeout,
 			KeepAlivePeriod:         h.options.KeepAlivePeriod.Build(),
 			MaxIncomingStreams:      4096,
-			Allow0RTT:               true,
+			Allow0RTT:               false, // CONNECT не идемпотентен — 0-RTT уязвим к реплею
 			DisablePathMTUDiscovery: h.options.DisablePathMTUDiscovery,
 		}
 		if h.randomReloader != nil {
 			reloader := h.randomReloader
 			length := tls.RandomPrefixLenOrDefault(h.randomPrefixLen)
-			replay := tls.NewReplayCache()
+			replay := h.replayCache
 			quicConfig.ServerClientRandomVerify = func(random [32]byte, clientHello []byte) bool {
 				set := reloader.Current()
 				if len(set.Secrets) > 0 {
@@ -327,7 +345,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		scope.Add(quicListener.Close)
 		go func() {
 			_ = h.http3Server.ServeListener(quicListener)
-			_ = udpConn.Close()
+			_ = jitteredUDPConn.Close()
 		}()
 	}
 
@@ -433,6 +451,13 @@ func (h *Inbound) serveConn(rawConn net.Conn, handler http.Handler) {
 	if !checkSNI(h.options.AllowedSNI, tlsConn.ConnectionState().ServerName) {
 		sni := tlsConn.ConnectionState().ServerName
 		h.logger.Debug("trusttunnel: rejected SNI: ", sni)
+		if h.fallbackHandler != nil && tlsConn.ConnectionState().NegotiatedProtocol == http2.NextProtoTLS {
+			h.h2Server.ServeConn(tlsConn, &http2.ServeConnOpts{
+				Context: h.ctx,
+				Handler: h.fallbackHandler,
+			})
+			return
+		}
 		tlsConn.Close()
 		return
 	}

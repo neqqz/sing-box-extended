@@ -326,12 +326,16 @@ func (c *UTLSClientConfig) SetECHConfigList(EncryptedClientHelloConfigList []byt
 // stdTLSConfig строит crypto/tls.Config для QUIC (utls не используется напрямую в QUIC).
 func (c *UTLSClientConfig) stdTLSConfig() *tls.Config {
 	cfg := &tls.Config{
-		ServerName:         c.config.ServerName,
-		RootCAs:            c.config.RootCAs,
-		NextProtos:         c.config.NextProtos,
-		InsecureSkipVerify: c.config.InsecureSkipVerify,
-		MinVersion:         c.config.MinVersion,
-		MaxVersion:         c.config.MaxVersion,
+		ServerName:                     c.config.ServerName,
+		RootCAs:                        c.config.RootCAs,
+		NextProtos:                     c.config.NextProtos,
+		InsecureSkipVerify:             c.config.InsecureSkipVerify,
+		VerifyPeerCertificate:          c.config.VerifyPeerCertificate,
+		Time:                           c.config.Time,
+		CipherSuites:                   slices.Clone(c.config.CipherSuites),
+		EncryptedClientHelloConfigList: slices.Clone(c.config.EncryptedClientHelloConfigList),
+		MinVersion:                     c.config.MinVersion,
+		MaxVersion:                     c.config.MaxVersion,
 		// CurvePreferences: если пользователь задал явно — уважаем его выбор.
 		// Иначе современный дефолт Go (с X25519MLKEM768).
 		// Раньше PQ вырезали из-за размера ClientHello (~1479 байт) и
@@ -347,9 +351,27 @@ func (c *UTLSClientConfig) stdTLSConfig() *tls.Config {
 			return []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521}
 		}(),
 	}
+	for _, cert := range c.config.Certificates {
+		stdCert := tls.Certificate{
+			Certificate:                 cert.Certificate,
+			PrivateKey:                  cert.PrivateKey,
+			OCSPStaple:                  cert.OCSPStaple,
+			SignedCertificateTimestamps: cert.SignedCertificateTimestamps,
+			Leaf:                        cert.Leaf,
+		}
+		for _, s := range cert.SupportedSignatureAlgorithms {
+			stdCert.SupportedSignatureAlgorithms = append(stdCert.SupportedSignatureAlgorithms, tls.SignatureScheme(s))
+		}
+		cfg.Certificates = append(cfg.Certificates, stdCert)
+	}
+	var verifyName string
 	if c.certDomain != "" {
+		verifyName = c.certDomain
+	} else if c.disableSNI && c.verifyServerName && c.config.VerifyPeerCertificate == nil {
+		verifyName = c.serverName
+	}
+	if verifyName != "" {
 		cfg.InsecureSkipVerify = true
-		certDomain := c.certDomain
 		rootCAs := c.config.RootCAs
 		timeFn := c.config.Time
 		cfg.VerifyConnection = func(state tls.ConnectionState) error {
@@ -357,7 +379,7 @@ func (c *UTLSClientConfig) stdTLSConfig() *tls.Config {
 				return E.New("tls: no peer certificates")
 			}
 			opts := x509.VerifyOptions{
-				DNSName:       certDomain,
+				DNSName:       verifyName,
 				Roots:         rootCAs,
 				Intermediates: x509.NewCertPool(),
 			}
@@ -725,6 +747,9 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 	}
 	if len(clientRandomPrefixSecrets) > 0 && len(clientRandomPrefixes) > 0 {
 		return nil, E.New("client_random_prefix and client_random_prefix_secret are mutually exclusive; secret-based rotation replaces the static prefix entirely")
+	}
+	if options.ClientRandomPrefixLen < 0 || options.ClientRandomPrefixLen > 32 {
+		return nil, E.New("client_random_prefix_len: must be between 1 and 32 (or 0 for default 8)")
 	}
 	var config Config = &UTLSClientConfig{
 		ctx:                       ctx,
