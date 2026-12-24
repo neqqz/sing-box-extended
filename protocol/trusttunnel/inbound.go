@@ -265,12 +265,13 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return err
 		}
 
-		h2IdleTimeout := 20 * time.Second
+		h2IdleTimeout := trusttunnel.DefaultSessionTimeout * 2
 		if h.options.IdleTimeout > 0 {
 			h2IdleTimeout = h.options.IdleTimeout.Build()
 		}
 		h.h2Server = &http2.Server{
 			IdleTimeout:                  h2IdleTimeout,
+			MaxConcurrentStreams:         1000,
 			MaxUploadBufferPerStream:     8 << 20,  // 8 MB
 			MaxUploadBufferPerConnection: 16 << 20, // 16 MB
 		}

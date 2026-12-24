@@ -219,13 +219,15 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 				return options.Dialer.DialContext(ctx, network, client.server)
 			}
 		}
-		h2Transport := &http2.Transport{
-			DialTLSContext: dialTLSContext,
-			AllowHTTP:      true,
+		readIdleTimeout := options.KeepAlivePeriod
+		if readIdleTimeout <= 0 {
+			readIdleTimeout = DefaultKeepAlivePeriod
 		}
-		if options.KeepAlivePeriod > 0 {
-			h2Transport.ReadIdleTimeout = options.KeepAlivePeriod
-			h2Transport.PingTimeout = 15 * time.Second
+		h2Transport := &http2.Transport{
+			DialTLSContext:  dialTLSContext,
+			AllowHTTP:       true,
+			ReadIdleTimeout: readIdleTimeout,
+			PingTimeout:     DefaultHealthCheckTimeout,
 		}
 		client.roundTripper = h2Transport
 	}
@@ -299,6 +301,10 @@ func (c *Client) roundTrip(ctx context.Context, request *http.Request, conn *htt
 			_ = pipeWriter.CloseWithError(err)
 			_ = pipeReader.CloseWithError(err)
 			conn.setup(nil, err)
+			if response.StatusCode == http.StatusProxyAuthRequired {
+				c.cancel()
+				go func() { _ = c.Close() }()
+			}
 		} else {
 			c.resetHealthCheckTimer()
 			conn.setup(response.Body, nil)
