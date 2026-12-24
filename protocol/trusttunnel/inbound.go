@@ -346,7 +346,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		timingMin, timingMax, timingPackets := timingRange(h.options.Timing)
 		jitteredUDPConn := obfs.NewJitterPacketConn(udpConn, timingMin, timingMax, timingPackets)
-		quicListener, err := qtls.ListenEarly(jitteredUDPConn, h.http3TLSConfig, quicConfig)
+		quicListener, err := qtls.ListenEarly(jitteredUDPConn, h.http3TLSConfig, quicConfig, qtls.ListenOptions{})
 		if err != nil {
 			return err
 		}

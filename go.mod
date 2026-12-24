@@ -65,7 +65,7 @@ require (
 	github.com/sagernet/sing-mux v0.3.10-0.20261130041420-bc4e03cf6f04
 	github.com/sagernet/sing-openconnect v0.1.1-0.20261217090357-61861c9f342a
 	github.com/sagernet/sing-openvpn v0.1.1-0.20261215040643-541f0c235023
-	github.com/sagernet/sing-quic v0.7.2-0.20261207120018-e1f608e0ac05
+	github.com/sagernet/sing-quic v0.7.2-0.20261223024356-8f876198ea59
 	github.com/sagernet/sing-shadowsocks v0.2.9-0.20261213143948-b7c69cd26154
 	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261130040933-46f0d2cda3d6
 	github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db
@@ -283,6 +283,6 @@ replace github.com/shtorm-7/rmux => github.com/shtorm-7/rmux v1.0.2
 
 replace github.com/kulikov0/headless-client => github.com/shtorm-7/headless-client v0.1.0-extended-1.0.0
 
-replace github.com/sagernet/quic-go => github.com/neqqz/quic-go v0.0.0-20261213143653-7ce52625985d
+replace github.com/sagernet/quic-go => github.com/neqqz/quic-go v0.0.0-20261224141210-ce0b3d7d73d5
 
 replace github.com/metacubex/utls => github.com/neqqz/utls v1.8.8-0.20261211075339-2f914996c61b

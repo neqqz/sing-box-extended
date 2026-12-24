@@ -164,6 +164,7 @@ func dialQUIC(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, quicC
 		bufio.NewBindPacketConn(udpConn, quicEndpoint),
 		NewTLSConfig(tlsConfig, 20),
 		quicConfig,
+		nil,
 	)
 	if err != nil {
 		_ = udpConn.Close()

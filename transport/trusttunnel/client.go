@@ -191,7 +191,7 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 				conn, err = qd.DialEarly(dialCtx, pktConn, udpConn.RemoteAddr(), quicConfig)
 			} else {
 				jConn := obfs.NewJitterConn(udpConn, options.JitterMinMS, options.JitterMaxMS, options.JitterPackets)
-				conn, err = qtls.DialEarly(dialCtx, jConn, options.TLSConfig, quicConfig)
+				conn, err = qtls.DialEarly(dialCtx, jConn, options.TLSConfig, quicConfig, nil)
 			}
 			if err != nil {
 				_ = udpConn.Close()

@@ -21,31 +21,63 @@ func (s *ECHClientConfig) fetchSTDConfig(ctx context.Context) (*STDConfig, error
 	return tlsConfig.STDConfig()
 }
 
-func (s *ECHClientConfig) Dial(ctx context.Context, conn net.Conn, config *quic.Config) (*quic.Conn, error) {
+func (s *ECHClientConfig) Dial(ctx context.Context, conn net.Conn, config *quic.Config, codec quic.PacketCodec) (*quic.Conn, error) {
 	tlsConfig, err := s.fetchSTDConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return quic.DialConn(ctx, conn, tlsConfig, config)
+	if codec == nil {
+		return quic.DialConn(ctx, conn, tlsConfig, config)
+	}
+	transport := &quic.Transport{
+		Conn:        quic.WrapConnected(conn),
+		PacketCodec: codec,
+	}
+	transport.SetSingleUse(true)
+	return transport.Dial(ctx, conn.RemoteAddr(), tlsConfig, config)
 }
 
-func (s *ECHClientConfig) DialEarly(ctx context.Context, conn net.Conn, config *quic.Config) (*quic.Conn, error) {
+func (s *ECHClientConfig) DialEarly(ctx context.Context, conn net.Conn, config *quic.Config, codec quic.PacketCodec) (*quic.Conn, error) {
 	tlsConfig, err := s.fetchSTDConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return quic.DialEarlyConn(ctx, conn, tlsConfig, config)
-}
-
-func (s *ECHClientConfig) CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, quicConfig *quic.Config) http.RoundTripper {
-	return s.createHTTP3Transport(quicConnPtr, quicConfig, func(ctx context.Context, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
+	if codec == nil {
 		return quic.DialEarlyConn(ctx, conn, tlsConfig, config)
+	}
+	transport := &quic.Transport{
+		Conn:        quic.WrapConnected(conn),
+		PacketCodec: codec,
+	}
+	transport.SetSingleUse(true)
+	return transport.DialEarly(ctx, conn.RemoteAddr(), tlsConfig, config)
+}
+
+func (s *ECHClientConfig) CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, quicConfig *quic.Config, codec quic.PacketCodec) http.RoundTripper {
+	return s.createHTTP3Transport(quicConnPtr, quicConfig, func(ctx context.Context, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
+		if codec == nil {
+			return quic.DialEarlyConn(ctx, conn, tlsConfig, config)
+		}
+		transport := &quic.Transport{
+			Conn:        quic.WrapConnected(conn),
+			PacketCodec: codec,
+		}
+		transport.SetSingleUse(true)
+		return transport.DialEarly(ctx, conn.RemoteAddr(), tlsConfig, config)
 	})
 }
 
-func (s *ECHClientConfig) CreatePacketTransport(conn net.PacketConn, remoteAddr net.Addr, quicConnPtr **quic.Conn, quicConfig *quic.Config) http.RoundTripper {
+func (s *ECHClientConfig) CreatePacketTransport(conn net.PacketConn, remoteAddr net.Addr, quicConnPtr **quic.Conn, quicConfig *quic.Config, codec quic.PacketCodec) http.RoundTripper {
 	return s.createHTTP3Transport(quicConnPtr, quicConfig, func(ctx context.Context, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
-		return quic.DialEarly(ctx, conn, remoteAddr, tlsConfig, config)
+		if codec == nil {
+			return quic.DialEarly(ctx, conn, remoteAddr, tlsConfig, config)
+		}
+		transport := &quic.Transport{
+			Conn:        conn,
+			PacketCodec: codec,
+		}
+		transport.SetSingleUse(true)
+		return transport.DialEarly(ctx, remoteAddr, tlsConfig, config)
 	})
 }
 
