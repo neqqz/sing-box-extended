@@ -69,8 +69,21 @@ func randomUDPPaddingLength(min, max int) int {
 const asciiLetters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 func fillRandomASCII(dst []byte) {
-	for i := range dst {
-		dst[i] = asciiLetters[rand.IntN(len(asciiLetters))]
+	// Ten 6-bit samples per word. Reject 62 and 63 to keep all 62
+	// alphanumeric characters equally likely.
+	for len(dst) > 0 {
+		bits := rand.Uint64()
+		for range 10 {
+			index := bits & 63
+			bits >>= 6
+			if index < uint64(len(asciiLetters)) {
+				dst[0] = asciiLetters[index]
+				dst = dst[1:]
+				if len(dst) == 0 {
+					return
+				}
+			}
+		}
 	}
 }
 

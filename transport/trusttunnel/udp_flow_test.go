@@ -119,8 +119,8 @@ func TestUDPFlowQueueIsolation(t *testing.T) {
 	defer mux.close()
 	a := udpPair{target: M.ParseSocksaddr("192.0.2.1:53")}
 	b := udpPair{target: M.ParseSocksaddr("192.0.2.1:54")}
-	slow := mux.enqueue(a, buf.As([]byte{1}))
-	for range cap(slow.packets) {
+	mux.enqueue(a, buf.As([]byte{1}))
+	for range maxFlowPackets {
 		mux.enqueue(a, buf.As([]byte{2}))
 	}
 	packet := buf.NewSize(1200)
@@ -172,4 +172,37 @@ func TestUDPIdleTimerReuse(t *testing.T) {
 		time.Sleep(udpFlowTimeout / 2)
 		expectFlows(0)
 	})
+}
+
+func TestUDPQueueGrowth(t *testing.T) {
+	m := &udpMux{flows: make(map[udpPair]*udpFlow)}
+	defer m.close()
+	pair := udpPair{target: M.ParseSocksaddr("192.0.2.1:53")}
+	f := m.enqueue(pair, buf.As([]byte{0}))
+	if f.backlog != nil {
+		t.Fatal("allocated full queue for a single packet")
+	}
+	for i := 1; i <= maxFlowPackets; i++ {
+		m.enqueue(pair, buf.As([]byte{byte(i)}))
+	}
+	if m.queued.Load() != maxFlowPackets {
+		t.Fatal("unexpected queue size")
+	}
+	for i := range maxFlowPackets {
+		p, _, err := f.WaitReadPacket()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Bytes()[0] != byte(i) {
+			t.Fatalf("out of order at %d", i)
+		}
+		p.Release()
+	}
+	if m.queued.Load() != 0 {
+		t.Fatal("queue not drained")
+	}
+	f.Close()
+	if _, _, err := f.WaitReadPacket(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("closed queue: %v", err)
+	}
 }

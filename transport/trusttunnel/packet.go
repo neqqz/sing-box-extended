@@ -162,15 +162,13 @@ func readDatagram(r io.Reader, h *[requestHeader]byte) (udpPair, *buf.Buffer, er
 		return udpPair{}, nil, err
 	}
 	pair := udpPair{client: [18]byte(h[4:22]), target: decodeEndpoint(h[22:40])}
-	if appLen > 0 {
-		if err := rw.SkipN(r, appLen); err != nil {
-			return udpPair{}, nil, err
-		}
-	}
-	packet := buf.NewSize(size)
-	if _, err := packet.ReadFullFrom(r, size); err != nil {
+	// Read padding and payload together. The skipped prefix becomes spare
+	// headroom for the next writer, without a second scratch buffer.
+	packet := buf.NewSize(appLen + size)
+	if _, err := packet.ReadFullFrom(r, appLen+size); err != nil {
 		packet.Release()
 		return udpPair{}, nil, err
 	}
+	packet.Advance(appLen)
 	return pair, packet, nil
 }
