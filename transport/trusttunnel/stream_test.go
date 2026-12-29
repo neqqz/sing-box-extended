@@ -19,7 +19,12 @@ func BenchmarkTunnelStream(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer pool.Close()
-	pool.clients[0].roundTripper = roundTripFunc(func(*http.Request) (*http.Response, error) {
+	first, err := pool.acquire()
+	if err != nil {
+		b.Fatal(err)
+	}
+	first.release()
+	first.roundTripper = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 	})
 	b.ReportAllocs()

@@ -26,6 +26,7 @@ import (
 	"github.com/sagernet/sing/service/pause"
 
 	"github.com/sagernet/quic-go"
+	quiccongestion "github.com/sagernet/quic-go/congestion"
 	"github.com/sagernet/quic-go/http3"
 	qtls "github.com/sagernet/sing-quic"
 	"golang.org/x/net/http2"
@@ -72,6 +73,32 @@ type Client struct {
 }
 
 func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
+	factory, err := clientFactory(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	return factory(), nil
+}
+
+// Validate and prepare shared configuration even if the pool is never used.
+func clientFactory(ctx context.Context, options ClientOptions) (func() *Client, error) {
+	var congestionControl func(*quic.Conn) quiccongestion.CongestionControl
+	alpn := http2.NextProtoTLS
+	if options.QUIC {
+		var err error
+		congestionControl, err = congestion.NewCongestionControl(options.CongestionControl, options.CWND, ntp.TimeFuncFromContext(ctx))
+		if err != nil {
+			return nil, err
+		}
+		alpn = "h3"
+	}
+	if options.TLSConfig != nil && len(options.TLSConfig.NextProtos()) == 0 {
+		options.TLSConfig.SetNextProtos([]string{alpn})
+	}
+	return func() *Client { return newClient(ctx, options, congestionControl) }, nil
+}
+
+func newClient(ctx context.Context, options ClientOptions, congestionControl func(*quic.Conn) quiccongestion.CongestionControl) *Client {
 	ctx, cancel := context.WithCancel(ctx)
 	ua := options.UserAgent
 	if ua == "" {
@@ -94,14 +121,6 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 		udpPaddingMax: options.UDPPaddingMax,
 	}
 	if options.QUIC {
-		congestionControlFactory, err := congestion.NewCongestionControl(options.CongestionControl, options.CWND, ntp.TimeFuncFromContext(ctx))
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		if options.TLSConfig != nil && len(options.TLSConfig.NextProtos()) == 0 {
-			options.TLSConfig.SetNextProtos([]string{"h3"})
-		}
 		idleTimeout := options.IdleTimeout
 		if idleTimeout == 0 {
 			idleTimeout = DefaultSessionTimeout * 2
@@ -130,7 +149,7 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 					_ = udpConn.Close()
 					return nil, err
 				}
-				conn.SetCongestionControl(congestionControlFactory(conn))
+				conn.SetCongestionControl(congestionControl(conn))
 				// A custom dialer owns its socket, including after GOAWAY.
 				stop := context.AfterFunc(client.ctx, func() { _ = conn.CloseWithError(0, "") })
 				context.AfterFunc(conn.Context(), func() { stop(); _ = udpConn.Close() })
@@ -140,9 +159,6 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 	} else {
 		dialer := options.Dialer
 		if options.TLSConfig != nil {
-			if len(options.TLSConfig.NextProtos()) == 0 {
-				options.TLSConfig.SetNextProtos([]string{http2.NextProtoTLS})
-			}
 			dialer = tls.NewDialer(dialer, options.TLSConfig)
 		}
 		h2Transport := &http2.Transport{IdleConnTimeout: options.IdleTimeout, AllowHTTP: true}
@@ -163,7 +179,7 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 		handle := client.pause.RegisterCallback(func(int) { client.updateHealthChecks(0) })
 		context.AfterFunc(ctx, func() { client.pause.UnregisterCallback(handle) })
 	}
-	return client, nil
+	return client
 }
 
 func nextHealthCheckInterval() time.Duration {
@@ -376,12 +392,14 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 }
 
 type MultiplexClient struct {
-	mutex    sync.Mutex
-	ctx      context.Context
-	options  ClientOptions
-	clients  []*Client
-	closed   bool
-	dropIdle atomic.Bool
+	mutex           sync.Mutex
+	ctx             context.Context
+	newClient       func() *Client
+	maxConnections  int
+	streamThreshold int
+	clients         []*Client
+	closed          bool
+	dropIdle        atomic.Bool
 }
 
 func NewMultiplexClient(ctx context.Context, options ClientOptions) (*MultiplexClient, error) {
@@ -389,13 +407,20 @@ func NewMultiplexClient(ctx context.Context, options ClientOptions) (*MultiplexC
 		options.MaxConnections = 8
 		options.MinStreams = 5
 	}
-	client, err := NewClient(ctx, options)
+	factory, err := clientFactory(ctx, options)
 	if err != nil {
 		return nil, err
 	}
-	pool := &MultiplexClient{ctx: ctx, options: options, clients: []*Client{client}}
-	client.pool = pool
-	return pool, nil
+	threshold := options.MaxStreams
+	if threshold <= 0 && options.MaxConnections > 0 {
+		threshold = max(1, options.MinStreams)
+	}
+	return &MultiplexClient{
+		ctx:             ctx,
+		newClient:       factory,
+		maxConnections:  options.MaxConnections,
+		streamThreshold: threshold,
+	}, nil
 }
 
 func (c *MultiplexClient) Dial(ctx context.Context, host string) (net.Conn, error) {
@@ -503,25 +528,11 @@ func (c *MultiplexClient) getClientLocked() (*Client, error) {
 	}
 	clear(c.clients[len(live):])
 	c.clients = live
-	if best != nil {
-		// max_connections caps the pool. max_streams is the preferred
-		// threshold for adding a connection when both options are set.
-		limit := c.options.MaxConnections
-		threshold := c.options.MaxStreams
-		if threshold <= 0 && limit > 0 {
-			threshold = max(1, c.options.MinStreams)
-		}
-		if threshold <= 0 || (limit > 0 && len(live) >= limit) || best.count.Load() < int64(threshold) {
-			return best, nil
-		}
+	// max_connections caps the pool. max_streams takes priority when set.
+	if best != nil && (c.streamThreshold <= 0 || (c.maxConnections > 0 && len(live) >= c.maxConnections) || best.count.Load() < int64(c.streamThreshold)) {
+		return best, nil
 	}
-	client, err := NewClient(c.ctx, c.options)
-	if err != nil {
-		if best != nil {
-			return best, nil
-		}
-		return nil, err
-	}
+	client := c.newClient()
 	client.pool = c
 	c.clients = append(c.clients, client)
 	return client, nil

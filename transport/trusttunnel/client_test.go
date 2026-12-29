@@ -171,7 +171,11 @@ func TestPoolIdleCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	first := pool.clients[0]
+	first, err := pool.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.release()
 	first.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		pool.CloseIdleConnections() // Pending CONNECT still owns its session.
 		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
@@ -233,7 +237,11 @@ func TestPoolLimitsAndReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	first := pool.clients[0]
+	first, err := pool.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.release()
 	first.count.Store(2)
 	if got, err := pool.acquire(); err != nil || got != first {
 		t.Fatal("opened session below threshold")
@@ -257,5 +265,29 @@ func TestPoolLimitsAndReset(t *testing.T) {
 	pool.Reset()
 	if _, err := pool.acquire(); !errors.Is(err, net.ErrClosed) {
 		t.Fatal("reset reopened a closed pool")
+	}
+}
+
+func TestPoolCreatesTransportOnFirstUse(t *testing.T) {
+	for _, quic := range []bool{false, true} {
+		pool, err := NewMultiplexClient(t.Context(), ClientOptions{QUIC: quic})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		if len(pool.clients) != 0 {
+			t.Fatal("unused pool has a transport")
+		}
+		client, err := pool.acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pool.clients) != 1 || client.roundTripper == nil {
+			t.Fatal("first acquisition did not create a transport")
+		}
+		client.release()
+	}
+	if _, err := NewMultiplexClient(t.Context(), ClientOptions{QUIC: true, CongestionControl: "invalid"}); err == nil {
+		t.Fatal("invalid QUIC configuration accepted at startup")
 	}
 }
