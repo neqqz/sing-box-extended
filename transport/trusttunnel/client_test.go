@@ -1,0 +1,261 @@
+package trusttunnel
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
+
+	"golang.org/x/net/http2"
+)
+
+func TestHTTP2IdleTimeout(t *testing.T) {
+	for _, timeout := range []time.Duration{0, 10 * time.Second} {
+		client, err := NewClient(t.Context(), ClientOptions{IdleTimeout: timeout})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if got := client.roundTripper.(*http2.Transport).IdleConnTimeout; got != timeout {
+			t.Errorf("IdleConnTimeout = %s, want %s", got, timeout)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestDialCancellation(t *testing.T) {
+	c, err := NewClient(t.Context(), ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	if _, err := c.Dial(ctx, "example.com:443"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Dial: %v", err)
+	}
+	if c.count.Load() != 0 || c.ctx.Err() != nil {
+		t.Fatal("canceled dial leaked a stream or closed the session")
+	}
+
+	var stream context.Context
+	c.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		stream = r.Context()
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	ctx, stop := context.WithCancel(t.Context())
+	conn, err := c.Dial(ctx, "example.com:443")
+	stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stream.Err() != nil {
+		t.Fatal("dial cancellation closed an established tunnel")
+	}
+	_ = conn.Close()
+	_ = conn.Close()
+	if stream.Err() == nil || c.count.Load() != 0 {
+		t.Fatal("stream was not released exactly once")
+	}
+}
+
+func TestHealthCheckOnlyWhenIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := NewClient(t.Context(), ClientOptions{HealthCheck: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		var checks atomic.Int32
+		c.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Host == HealthCheckMagicAddress {
+				checks.Add(1)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("abcd"))}, nil
+		})
+		conn, err := c.Dial(t.Context(), "example.com:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		for range 4 {
+			time.Sleep(4 * time.Second)
+			if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := checks.Load(); n != 0 {
+			t.Fatalf("%d checks during download", n)
+		}
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		if n := checks.Load(); n != 1 {
+			t.Fatalf("%d checks after becoming idle", n)
+		}
+	})
+}
+
+func TestHealthCheckPauseAndResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := pause.WithDefaultManager(t.Context())
+		manager := service.FromContext[pause.Manager](ctx)
+		c, err := NewClient(ctx, ClientOptions{HealthCheck: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		var checks atomic.Int32
+		c.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Host == HealthCheckMagicAddress && checks.Add(1) == 1 {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})
+		expect := func(after time.Duration, want int32) {
+			t.Helper()
+			time.Sleep(after)
+			synctest.Wait()
+			if got := checks.Load(); got != want || c.ctx.Err() != nil {
+				t.Fatalf("checks = %d, want %d, session error = %v", got, want, c.ctx.Err())
+			}
+		}
+
+		conn, err := c.Dial(ctx, "example.com:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		expect(9*time.Second, 1) // First probe is in flight.
+		manager.DevicePause()
+		expect(10*time.Minute, 1)
+		manager.NetworkPause()
+		manager.DeviceWake()
+		expect(time.Minute, 1)
+		manager.NetworkWake()
+		expect(4*time.Second, 1)
+		expect(5*time.Second, 2)
+		conn.Close()
+		expect(10*time.Minute, 2)
+
+		packet, err := c.ListenPacket(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer packet.Close()
+		expect(9*time.Second, 3)
+	})
+}
+
+func TestPoolIdleCleanup(t *testing.T) {
+	ctx := pause.WithDefaultManager(t.Context())
+	manager := service.FromContext[pause.Manager](ctx)
+	pool, err := NewMultiplexClient(ctx, ClientOptions{MaxConnections: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	first := pool.clients[0]
+	first.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		pool.CloseIdleConnections() // Pending CONNECT still owns its session.
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	conn, err := pool.Dial(ctx, "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := pool.ListenPacket(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.CloseIdleConnections()
+	manager.DevicePause()
+	conn.Close()
+	if first.ctx.Err() != nil || len(pool.clients) != 1 {
+		t.Fatal("dropped active session")
+	}
+	packet.Close()
+	if first.ctx.Err() == nil || len(pool.clients) != 0 {
+		t.Fatal("retained session after last stream closed during sleep")
+	}
+	manager.DeviceWake()
+
+	next, err := pool.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.SetKeepIdleConnections(false)
+	if next.ctx.Err() != nil {
+		t.Fatal("dropped reserved session")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := next.Dial(canceled, "example.com:443"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if next.ctx.Err() == nil || len(pool.clients) != 0 {
+		t.Fatal("canceled dial retained an unreferenced session")
+	}
+	pool.SetKeepIdleConnections(true)
+	reused, err := pool.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused.release()
+	if reused.ctx.Err() != nil {
+		t.Fatal("failed to restore session reuse")
+	}
+	pool.CloseIdleConnections()
+	if reused.ctx.Err() == nil {
+		t.Fatal("idle session survived explicit cleanup")
+	}
+}
+
+func TestPoolLimitsAndReset(t *testing.T) {
+	pool, err := NewMultiplexClient(t.Context(), ClientOptions{MaxConnections: 2, MaxStreams: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	first := pool.clients[0]
+	first.count.Store(2)
+	if got, err := pool.acquire(); err != nil || got != first {
+		t.Fatal("opened session below threshold")
+	}
+	first.count.Store(3)
+	second, err := pool.acquire()
+	if err != nil || second == first {
+		t.Fatal("did not open second session")
+	}
+	second.count.Store(4)
+	if got, err := pool.acquire(); err != nil || got != first || len(pool.clients) != 2 {
+		t.Fatal("did not respect pool cap")
+	}
+	pool.Reset()
+	if got, err := pool.acquire(); err != nil || got == first || got == second {
+		t.Fatal("reset reused an old session")
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pool.Reset()
+	if _, err := pool.acquire(); !errors.Is(err, net.ErrClosed) {
+		t.Fatal("reset reopened a closed pool")
+	}
+}

@@ -1,80 +1,23 @@
 {
   "dns": {
-    "servers": [
-      {
-        "type": "local",
-        "tag": "default"
-      }
-    ]
+    "servers": [{ "type": "local", "tag": "local" }]
   },
   "inbounds": [
     {
       "type": "mixed",
-      "tag": "mixed-in",
+      "listen": "127.0.0.1",
       "listen_port": 7897
     }
   ],
   "outbounds": [
     {
-      "type": "direct",
-      "tag": "direct"
-    },
-    {
       "type": "trusttunnel",
-      "tag": "trusttunnel-h2",
-      "server": "example.com",
+      "server": "vpn.example.com",
       "server_port": 443,
       "username": "user1",
-      "password": "password1",
-      "network": ["tcp", "udp"],
-      "health_check": true,
-      "multiplex": {
-        "enabled": true,
-        "max_connections": 8,
-        "min_streams": 5,
-        "max_streams": 0
-      },
-      "tls": {
-        "enabled": true,
-        "server_name": "example.com"
-      }
-      // Dial Fields
-    },
-    {
-      "type": "trusttunnel",
-      "tag": "trusttunnel-quic",
-      "server": "example.com",
-      "server_port": 443,
-      "username": "user1",
-      "password": "password1",
-      "network": ["tcp", "udp"],
-      "health_check": true,
-      "quic": true,
-      "congestion_controller": "bbr", // bbr, bbr_standard, bbr2, bbr3, bbr_aggressive, bbr_conservative, cubic, reno
-      "cwnd": 32, // currently ignored on QUIC (sing-quic hardcodes initial cwnd)
-      "disable_path_mtu_discovery": false, // QUIC only
-      "multiplex": {
-        "enabled": true,
-        "max_connections": 8,
-        "min_streams": 5,
-        "max_streams": 0
-      },
-      "tls": {
-        "enabled": true,
-        "server_name": "example.com"
-      }
-      // Dial Fields
-    },
-    {
-      "type": "selector",
-      "tag": "trusttunnel-selector",
-      "outbounds": ["trusttunnel-h2", "trusttunnel-quic"],
-      "default": "trusttunnel-h2"
+      "password": "replace-me",
+      "tls": { "enabled": true }
     }
   ],
-  "route": {
-    "final": "trusttunnel-selector",
-    "default_domain_resolver": "default",
-    "auto_detect_interface": true
-  }
+  "route": { "default_domain_resolver": "local" }
 }

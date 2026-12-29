@@ -45,6 +45,7 @@ func RegisterOutbound(registry *outbound.Registry) {
 var (
 	_ adapter.Outbound                = (*Outbound)(nil)
 	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
 )
 
 type Outbound struct {
@@ -98,26 +99,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		UDPPaddingMax:           udpPaddingMax,
 		UserAgent:               options.UserAgent,
 	}
-	// Раньше без multiplex.enabled создавался голый *Client — у него нет
-	// самовосстановления: Close() убивает его насовсем, и любую сетевую
-	// проблему (см. InterfaceUpdated/roundTrip ниже) пришлось бы чинить
-	// вручную пересозданием объекта на уровне Outbound (лишний мьютекс и
-	// код, которого нет в hysteria2/tuic/ssh). MultiplexClient это умеет
-	// «из коробки»: Close() обнуляет пул, а следующий Dial/ListenPacket сам
-	// поднимает свежий *Client. Поэтому заводим MultiplexClient всегда;
-	// maxConnections=1 без явного multiplex.enabled сохраняет прежнее
-	// поведение (один транспорт, без пулинга соединений) — 0/0/0 включил
-	// бы в NewMultiplexClient дефолтный пул на 8 соединений, что было бы
-	// неожиданной сменой поведения для тех, кто multiplex не просил.
-	maxConnections, minStreams, maxStreams := 1, 0, 0
-	if options.Multiplex != nil && options.Multiplex.Enabled {
-		maxConnections = options.Multiplex.MaxConnections
-		minStreams = options.Multiplex.MinStreams
-		maxStreams = options.Multiplex.MaxStreams
+	// Keep one reusable session unless pooling is explicitly enabled.
+	clientOpts.MaxConnections = 1
+	if mux := options.Multiplex; mux != nil && mux.Enabled {
+		clientOpts.MaxConnections = mux.MaxConnections
+		clientOpts.MinStreams = mux.MinStreams
+		clientOpts.MaxStreams = mux.MaxStreams
 	}
-	clientOpts.MaxConnections = maxConnections
-	clientOpts.MinStreams = minStreams
-	clientOpts.MaxStreams = maxStreams
 	client, err := trusttunnel.NewMultiplexClient(ctx, clientOpts)
 	if err != nil {
 		return nil, err
@@ -162,11 +150,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		if err != nil {
 			return nil, err
 		}
-		conn, err := h.client.ListenPacket(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return bufio.NewBindPacketConn(conn, resolved), nil
+		return h.client.DialPacket(ctx, resolved)
 	default:
 		return nil, E.New("unsupported network: ", network)
 	}
@@ -178,8 +162,15 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	if err != nil {
 		return nil, err
 	}
-	npc, _ := conn.(N.NetPacketConn)
-	return &resolvingPacketConn{PacketConn: conn, npc: npc, outbound: h, ctx: ctx}, nil
+	return &resolvingPacketConn{NetPacketConn: bufio.NewPacketConn(conn), outbound: h, ctx: ctx}, nil
+}
+
+func (h *Outbound) SetKeepIdleConnections(keep bool) {
+	h.client.SetKeepIdleConnections(keep)
+}
+
+func (h *Outbound) CloseIdleConnections() {
+	h.client.CloseIdleConnections()
 }
 
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
@@ -196,55 +187,24 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 var (
 	_ N.NetPacketConn = (*resolvingPacketConn)(nil)
-	_ N.FrontHeadroom = (*resolvingPacketConn)(nil)
 )
 
-// resolvingPacketConn резолвит Fqdn-only destination на каждый WriteTo/WritePacket,
-// т.к. в этом режиме (используется NAT-стеком tun) destination меняется
-// от вызова к вызову и не зафиксирован один раз при создании соединения.
+// A TUN packet connection can change its destination on every write.
 type resolvingPacketConn struct {
-	net.PacketConn
-	npc      N.NetPacketConn
+	N.NetPacketConn
 	outbound *Outbound
 	ctx      context.Context
 }
 
-func (c *resolvingPacketConn) Upstream() any {
-	return c.PacketConn
-}
-
-func (c *resolvingPacketConn) FrontHeadroom() int {
-	if fh, ok := c.PacketConn.(N.FrontHeadroom); ok {
-		return fh.FrontHeadroom()
-	}
-	return 0
-}
-
-func (c *resolvingPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	if c.npc != nil {
-		return c.npc.ReadPacket(buffer)
-	}
-	destination = M.Socksaddr{}
-	n, addr, err := c.PacketConn.ReadFrom(buffer.FreeBytes())
-	if err != nil {
-		return destination, err
-	}
-	buffer.Truncate(n)
-	return M.SocksaddrFromNet(addr), nil
-}
+func (c *resolvingPacketConn) Upstream() any { return c.NetPacketConn }
 
 func (c *resolvingPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	if destination.IsIP() {
-		if c.npc != nil {
-			return c.npc.WritePacket(buffer, destination)
-		}
-		defer buffer.Release()
-		_, err := c.PacketConn.WriteTo(buffer.Bytes(), destination.UDPAddr())
-		return err
+		return c.NetPacketConn.WritePacket(buffer, destination)
 	}
 	ctx := c.ctx
-	var cancel context.CancelFunc
 	if ctx == nil || ctx.Err() != nil {
+		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), C.TCPTimeout)
 		defer cancel()
 	}
@@ -253,28 +213,12 @@ func (c *resolvingPacketConn) WritePacket(buffer *buf.Buffer, destination M.Sock
 		buffer.Release()
 		return err
 	}
-	if c.npc != nil {
-		return c.npc.WritePacket(buffer, resolved)
-	}
-	defer buffer.Release()
-	_, err = c.PacketConn.WriteTo(buffer.Bytes(), resolved.UDPAddr())
-	return err
+	return c.NetPacketConn.WritePacket(buffer, resolved)
 }
 
 func (c *resolvingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	destination := M.SocksaddrFromNet(addr)
-	if destination.IsIP() {
-		return c.PacketConn.WriteTo(p, addr)
-	}
-	ctx := c.ctx
-	var cancel context.CancelFunc
-	if ctx == nil || ctx.Err() != nil {
-		ctx, cancel = context.WithTimeout(context.Background(), C.TCPTimeout)
-		defer cancel()
-	}
-	resolved, err := c.outbound.resolveDestination(ctx, destination)
-	if err != nil {
+	if err := c.WritePacket(buf.As(p), M.SocksaddrFromNet(addr)); err != nil {
 		return 0, err
 	}
-	return c.PacketConn.WriteTo(p, resolved.UDPAddr())
+	return len(p), nil
 }

@@ -22,6 +22,8 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/ntp"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
@@ -51,88 +53,22 @@ type ClientOptions struct {
 }
 
 type Client struct {
-	ctx              context.Context
-	cancel           context.CancelFunc
-	server           M.Socksaddr
-	serverString     string
-	username         string
-	password         string
-	userAgent        string
-	roundTripper     http.RoundTripper
-	quicDialer       func(ctx context.Context) (*quic.Conn, io.Closer, error)
-	quicConn         *quic.Conn
-	quicCloser       io.Closer
-	h3ClientConn     *http3.ClientConn
-	h3Transport      *http3.Transport
-	quicMtx          sync.Mutex
-	isQUIC           bool
-	startOnce        sync.Once
-	healthCheck      bool
-	healthCheckTimer atomic.Pointer[time.Timer]
-	count            atomic.Int64
-	udpPaddingMin    int
-	udpPaddingMax    int
-}
-
-type quicRoundTripper struct {
-	client *Client
-}
-
-func (q *quicRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	h3, err := q.client.getQUICClientConn(req.Context())
-	if err != nil {
-		return nil, err
-	}
-	return h3.RoundTrip(req)
-}
-
-func (c *Client) getQUICClientConn(ctx context.Context) (*http3.ClientConn, error) {
-	c.quicMtx.Lock()
-	defer c.quicMtx.Unlock()
-	if c.ctx.Err() != nil {
-		return nil, c.ctx.Err()
-	}
-	if c.h3ClientConn != nil && c.quicConn != nil && c.quicConn.Context().Err() == nil {
-		return c.h3ClientConn, nil
-	}
-	if c.h3ClientConn != nil {
-		_ = c.h3ClientConn.CloseWithError(0, "")
-		c.h3ClientConn = nil
-	}
-	if c.quicConn != nil {
-		_ = c.quicConn.CloseWithError(0, "")
-		c.quicConn = nil
-	}
-	if c.quicCloser != nil {
-		_ = c.quicCloser.Close()
-		c.quicCloser = nil
-	}
-
-	conn, closer, err := c.quicDialer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	h3Conn := c.h3Transport.NewClientConn(conn)
-	c.quicConn = conn
-	c.quicCloser = closer
-	c.h3ClientConn = h3Conn
-
-	go func() {
-		<-conn.Context().Done()
-		c.quicMtx.Lock()
-		if c.quicConn == conn {
-			_ = closer.Close()
-			c.h3ClientConn = nil
-			c.quicConn = nil
-			c.quicCloser = nil
-			if isFatalTransportError(context.Cause(conn.Context())) {
-				c.cancel()
-			}
-		}
-		c.quicMtx.Unlock()
-	}()
-
-	return h3Conn, nil
+	ctx           context.Context
+	cancel        context.CancelFunc
+	server        M.Socksaddr
+	serverURL     *url.URL
+	headers       http.Header
+	roundTripper  http.RoundTripper
+	pool          *MultiplexClient
+	pause         pause.Manager
+	healthMu      sync.Mutex
+	healthStreams int
+	stopChecks    context.CancelFunc
+	healthCheck   bool
+	lastRead      atomic.Int64
+	count         atomic.Int64
+	udpPaddingMin int
+	udpPaddingMax int
 }
 
 func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
@@ -144,17 +80,18 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 		ua = ""
 	}
 	client := &Client{
-		ctx:           ctx,
-		cancel:        cancel,
-		server:        options.Server,
-		serverString:  options.Server.String(),
-		username:      options.Username,
-		password:      options.Password,
-		userAgent:     ua,
+		ctx:       ctx,
+		cancel:    cancel,
+		server:    options.Server,
+		serverURL: &url.URL{Scheme: "https", Host: options.Server.String()},
+		headers: http.Header{
+			"Proxy-Authorization": {buildAuth(options.Username, options.Password)},
+			"User-Agent":          {ua},
+		},
+		pause:         service.FromContext[pause.Manager](ctx),
 		healthCheck:   options.HealthCheck,
 		udpPaddingMin: options.UDPPaddingMin,
 		udpPaddingMax: options.UDPPaddingMax,
-		isQUIC:        options.QUIC,
 	}
 	if options.QUIC {
 		congestionControlFactory, err := congestion.NewCongestionControl(options.CongestionControl, options.CWND, ntp.TimeFuncFromContext(ctx))
@@ -162,10 +99,8 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 			cancel()
 			return nil, err
 		}
-		if options.TLSConfig != nil {
-			if len(options.TLSConfig.NextProtos()) == 0 {
-				options.TLSConfig.SetNextProtos([]string{"h3"})
-			}
+		if options.TLSConfig != nil && len(options.TLSConfig.NextProtos()) == 0 {
+			options.TLSConfig.SetNextProtos([]string{"h3"})
 		}
 		idleTimeout := options.IdleTimeout
 		if idleTimeout == 0 {
@@ -176,46 +111,45 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 			KeepAlivePeriod:         options.KeepAlivePeriod,
 			DisablePathMTUDiscovery: options.DisablePathMTUDiscovery,
 		}
-		client.quicDialer = func(dialCtx context.Context) (*quic.Conn, io.Closer, error) {
-			udpConn, err := options.Dialer.DialContext(dialCtx, N.NetworkUDP, client.server)
-			if err != nil {
-				return nil, nil, err
-			}
-			var conn *quic.Conn
-			if qd, ok := options.TLSConfig.(tls.QUICDialer); ok {
-				conn, err = qd.DialEarly(dialCtx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), quicConfig)
-			} else {
-				conn, err = qtls.DialEarly(dialCtx, udpConn, options.TLSConfig, quicConfig, nil)
-			}
-			if err != nil {
-				_ = udpConn.Close()
-				return nil, nil, err
-			}
-			conn.SetCongestionControl(congestionControlFactory(conn))
-			return conn, udpConn, nil
-		}
-		client.h3Transport = &http3.Transport{
+		// The transport shares one connection per server and handles concurrent
+		// dials, canceled requests and idle reconnects.
+		client.roundTripper = &http3.Transport{
 			QUICConfig: quicConfig,
+			Dial: func(dialCtx context.Context, _ string, _ *stdtls.Config, cfg *quic.Config) (*quic.Conn, error) {
+				udpConn, err := options.Dialer.DialContext(dialCtx, N.NetworkUDP, client.server)
+				if err != nil {
+					return nil, err
+				}
+				var conn *quic.Conn
+				if qd, ok := options.TLSConfig.(tls.QUICDialer); ok {
+					conn, err = qd.DialEarly(dialCtx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), cfg)
+				} else {
+					conn, err = qtls.DialEarly(dialCtx, udpConn, options.TLSConfig, cfg, nil)
+				}
+				if err != nil {
+					_ = udpConn.Close()
+					return nil, err
+				}
+				conn.SetCongestionControl(congestionControlFactory(conn))
+				// A custom dialer owns its socket, including after GOAWAY.
+				stop := context.AfterFunc(client.ctx, func() { _ = conn.CloseWithError(0, "") })
+				context.AfterFunc(conn.Context(), func() { stop(); _ = udpConn.Close() })
+				return conn, nil
+			},
 		}
-		client.roundTripper = &quicRoundTripper{client: client}
 	} else {
-		var dialTLSContext func(ctx context.Context, network, addr string, _ *stdtls.Config) (net.Conn, error)
+		dialer := options.Dialer
 		if options.TLSConfig != nil {
 			if len(options.TLSConfig.NextProtos()) == 0 {
 				options.TLSConfig.SetNextProtos([]string{http2.NextProtoTLS})
 			}
-			tlsDialer := tls.NewDialer(options.Dialer, options.TLSConfig)
-			dialTLSContext = func(ctx context.Context, network, addr string, _ *stdtls.Config) (net.Conn, error) {
-				return tlsDialer.DialContext(ctx, network, client.server)
-			}
-		} else if options.Dialer != nil {
-			dialTLSContext = func(ctx context.Context, network, addr string, _ *stdtls.Config) (net.Conn, error) {
-				return options.Dialer.DialContext(ctx, network, client.server)
-			}
+			dialer = tls.NewDialer(dialer, options.TLSConfig)
 		}
-		h2Transport := &http2.Transport{
-			DialTLSContext: dialTLSContext,
-			AllowHTTP:      true,
+		h2Transport := &http2.Transport{IdleConnTimeout: options.IdleTimeout, AllowHTTP: true}
+		if dialer != nil {
+			h2Transport.DialTLSContext = func(ctx context.Context, network, _ string, _ *stdtls.Config) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, client.server)
+			}
 		}
 		// By default, rely on common/dialer's TCP keepalive (5m/75s, same as VLESS)
 		// instead of sending periodic H2 PING frames that wake mobile radios.
@@ -224,6 +158,10 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 			h2Transport.PingTimeout = DefaultHealthCheckTimeout
 		}
 		client.roundTripper = h2Transport
+	}
+	if client.healthCheck && client.pause != nil {
+		handle := client.pause.RegisterCallback(func(int) { client.updateHealthChecks(0) })
+		context.AfterFunc(ctx, func() { client.pause.UnregisterCallback(handle) })
 	}
 	return client, nil
 }
@@ -235,85 +173,125 @@ func nextHealthCheckInterval() time.Duration {
 	return base - base/4 + time.Duration(rand.Int64N(jitterRange+1))
 }
 
-func (c *Client) start() {
-	if c.healthCheck {
-		timer := time.NewTimer(nextHealthCheckInterval())
-		c.healthCheckTimer.Store(timer)
-		go c.loopHealthCheck(timer)
+func (c *Client) recordRead() {
+	if c != nil && c.healthCheck {
+		c.lastRead.Store(time.Now().UnixNano())
 	}
 }
 
-func (c *Client) loopHealthCheck(timer *time.Timer) {
+// Only established streams need probes. Stop the timer and any pending
+// probe on pause, then give the transport a full interval after wake.
+func (c *Client) updateHealthChecks(delta int) {
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	c.healthStreams += delta
+	if c.healthStreams == 0 || c.ctx.Err() != nil || (c.pause != nil && c.pause.IsPaused()) {
+		if c.stopChecks != nil {
+			c.stopChecks()
+			c.stopChecks = nil
+		}
+		return
+	}
+	if c.stopChecks == nil {
+		ctx, cancel := context.WithCancel(c.ctx)
+		c.stopChecks = cancel
+		go c.loopHealthCheck(ctx)
+	}
+}
+
+func (c *Client) loopHealthCheck(ctx context.Context) {
+	interval := nextHealthCheckInterval()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-timer.C:
-		case <-c.ctx.Done():
-			timer.Stop()
+		}
+		idle := time.Since(time.Unix(0, c.lastRead.Load()))
+		if idle < interval {
+			timer.Reset(interval - idle)
+			continue
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, DefaultHealthCheckTimeout)
+		err := c.HealthCheck(probeCtx)
+		cancel()
+		if ctx.Err() != nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(c.ctx, DefaultHealthCheckTimeout)
-		err := c.HealthCheck(ctx)
-		cancel()
 		if err != nil {
 			_ = c.Close()
 			return
 		}
+		interval = nextHealthCheckInterval()
+		timer.Reset(interval)
 	}
 }
 
-func (c *Client) resetHealthCheckTimer() {
-	if timer := c.healthCheckTimer.Load(); timer != nil {
-		timer.Reset(nextHealthCheckInterval())
+func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (*httpConn, error) {
+	// Pooled clients reserve the stream under the pool lock.
+	if c.pool == nil {
+		c.count.Add(1)
 	}
-}
-
-func (c *Client) roundTrip(ctx context.Context, request *http.Request, conn *httpConn) error {
-	c.startOnce.Do(c.start)
-	pipeReader, pipeWriter := io.Pipe()
-	request.Body = pipeReader
-	remoteAddr := conn.remoteAddr
-	localAddr := conn.localAddr
-	*conn = httpConn{writer: pipeWriter, created: make(chan struct{}), remoteAddr: remoteAddr, localAddr: localAddr}
-	c.count.Add(1)
-	conn.closeFn = sync.OnceFunc(func() { c.count.Add(-1) })
+	if err := ctx.Err(); err != nil {
+		c.release()
+		return nil, err
+	}
+	// The dial context governs establishment only. A successful tunnel belongs
+	// to the session, even when the caller immediately cancels its dial timeout.
 	requestCtx, cancel := context.WithCancel(c.ctx)
-	conn.cancelFn = cancel
-	go func() {
-		request = request.WithContext(requestCtx)
-		response, err := c.roundTripper.RoundTrip(request)
-		if err != nil {
-			_ = pipeWriter.CloseWithError(err)
-			_ = pipeReader.CloseWithError(err)
-			conn.setup(nil, err)
-			if isFatalTransportError(err) {
-				c.cancel()
-				go func() { _ = c.Close() }()
-			}
-		} else if response.StatusCode != http.StatusOK {
+	stop := context.AfterFunc(ctx, cancel)
+	reader, writer := io.Pipe()
+	request := c.newConnectRequest(requestCtx, host)
+	request.Body = reader
+	response, err := c.roundTripper.RoundTrip(request)
+	stop()
+	fatal := err != nil && isFatalTransportError(err)
+	if ctx.Err() != nil {
+		err = ctx.Err()
+		fatal = false
+	} else if err == nil && response.StatusCode != http.StatusOK {
+		err = fmt.Errorf("unexpected status code: %d", response.StatusCode)
+		fatal = response.StatusCode == http.StatusProxyAuthRequired
+	}
+	if err != nil {
+		cancel()
+		_ = reader.CloseWithError(err)
+		_ = writer.CloseWithError(err)
+		if response != nil && response.Body != nil {
 			_ = response.Body.Close()
-			err = fmt.Errorf("unexpected status code: %d", response.StatusCode)
-			_ = pipeWriter.CloseWithError(err)
-			_ = pipeReader.CloseWithError(err)
-			conn.setup(nil, err)
-			if response.StatusCode == http.StatusProxyAuthRequired {
-				c.cancel()
-				go func() { _ = c.Close() }()
-			}
-		} else {
-			c.resetHealthCheckTimer()
-			conn.setup(response.Body, nil)
 		}
-	}()
-	select {
-	case <-ctx.Done():
-		_ = conn.Close()
-		return ctx.Err()
-	case <-conn.created:
-		if conn.createErr != nil {
-			_ = conn.Close()
-			return conn.createErr
+		c.release()
+		if fatal {
+			_ = c.Close()
 		}
-		return nil
+		return nil, err
+	}
+	conn := &httpConn{
+		writer:     writer,
+		body:       response.Body,
+		cancelFn:   func() { cancel(); _ = reader.Close() },
+		remoteAddr: remote,
+		client:     c,
+	}
+	if c.healthCheck {
+		c.recordRead()
+		c.updateHealthChecks(1)
+	}
+	return conn, nil
+}
+
+func (c *Client) closeStream() {
+	if c.healthCheck {
+		c.updateHealthChecks(-1)
+	}
+	c.release()
+}
+
+func (c *Client) release() {
+	if c.count.Add(-1) == 0 && c.pool != nil && (c.pool.dropIdle.Load() || (c.pause != nil && c.pause.IsPaused())) {
+		c.pool.CloseIdleConnections()
 	}
 }
 
@@ -336,84 +314,55 @@ func isFatalTransportError(err error) bool {
 	return true
 }
 
-func (c *Client) newConnectRequest(host string) *http.Request {
-	header := http.Header{
-		"Proxy-Authorization": {buildAuth(c.username, c.password)},
-	}
-	if c.userAgent != "" {
-		header.Set("User-Agent", c.userAgent)
-	} else {
-		header["User-Agent"] = []string{""}
-	}
-	return &http.Request{
+func (c *Client) newConnectRequest(ctx context.Context, host string) *http.Request {
+	// Both transports treat the session URL and headers as read-only.
+	// Each stream owns its authority, body and cancellation context.
+	return (&http.Request{
 		Method:        http.MethodConnect,
-		URL:           &url.URL{Scheme: "https", Host: c.serverString},
-		Header:        header,
+		URL:           c.serverURL,
+		Header:        c.headers,
 		Host:          host,
 		ContentLength: -1,
-	}
+	}).WithContext(ctx)
 }
 
 func (c *Client) Dial(ctx context.Context, host string) (net.Conn, error) {
-	conn := &tcpConn{
-		httpConn: httpConn{
-			remoteAddr: M.ParseSocksaddr(host).TCPAddr(),
-		},
+	conn, err := c.openStream(ctx, host, M.ParseSocksaddr(host).TCPAddr())
+	if err != nil {
+		return nil, err
 	}
-	err := c.roundTrip(ctx, c.newConnectRequest(host), &conn.httpConn)
+	return &tcpConn{conn}, nil
+}
+
+func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
+	conn, err := c.openPacket(ctx, c.server.UDPAddr())
 	if err != nil {
 		return nil, err
 	}
 	return conn, nil
 }
 
-func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
-	conn := &clientPacketConn{
-		httpConn: httpConn{
-			remoteAddr: c.server.UDPAddr(),
-		},
-		paddingMin: c.udpPaddingMin,
-		paddingMax: c.udpPaddingMax,
-	}
-	err := c.roundTrip(ctx, c.newConnectRequest(UDPMagicAddress), &conn.httpConn)
+func (c *Client) openPacket(ctx context.Context, remote net.Addr) (*clientPacketConn, error) {
+	conn, err := c.openStream(ctx, UDPMagicAddress, remote)
 	if err != nil {
 		return nil, err
 	}
-	return conn, nil
+	return &clientPacketConn{httpConn: conn, paddingMin: c.udpPaddingMin, paddingMax: c.udpPaddingMax}, nil
 }
 
 func (c *Client) Close() error {
 	c.cancel()
-	c.quicMtx.Lock()
-	if c.h3ClientConn != nil {
-		_ = c.h3ClientConn.CloseWithError(0, "")
-		c.h3ClientConn = nil
-	}
-	if c.quicConn != nil {
-		_ = c.quicConn.CloseWithError(0, "")
-		c.quicConn = nil
-	}
-	if c.quicCloser != nil {
-		_ = c.quicCloser.Close()
-		c.quicCloser = nil
-	}
-	if c.h3Transport != nil {
-		_ = c.h3Transport.Close()
-		c.h3Transport = nil
-	}
-	c.quicMtx.Unlock()
-	if t, ok := c.roundTripper.(*http2.Transport); ok {
+	switch t := c.roundTripper.(type) {
+	case *http3.Transport:
+		return t.Close()
+	case *http2.Transport:
 		t.CloseIdleConnections()
-	}
-	if timer := c.healthCheckTimer.Swap(nil); timer != nil {
-		timer.Stop()
 	}
 	return nil
 }
 
 func (c *Client) HealthCheck(ctx context.Context) error {
-	defer c.resetHealthCheckTimer()
-	req := c.newConnectRequest(HealthCheckMagicAddress).WithContext(ctx)
+	req := c.newConnectRequest(ctx, HealthCheckMagicAddress)
 	response, err := c.roundTripper.RoundTrip(req)
 	if err != nil {
 		return err
@@ -422,141 +371,158 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status code: %d", response.StatusCode)
 	}
+	c.recordRead()
 	return nil
 }
 
 type MultiplexClient struct {
-	mutex          sync.Mutex
-	maxConnections int
-	minStreams     int
-	maxStreams     int
-	ctx            context.Context
-	options        ClientOptions
-	clients        []*Client
-	closed         bool
+	mutex    sync.Mutex
+	ctx      context.Context
+	options  ClientOptions
+	clients  []*Client
+	closed   bool
+	dropIdle atomic.Bool
 }
 
 func NewMultiplexClient(ctx context.Context, options ClientOptions) (*MultiplexClient, error) {
-	maxConnections := options.MaxConnections
-	minStreams := options.MinStreams
-	maxStreams := options.MaxStreams
-	if maxConnections == 0 && minStreams == 0 && maxStreams == 0 {
-		maxConnections = 8
-		minStreams = 5
+	if options.MaxConnections == 0 && options.MinStreams == 0 && options.MaxStreams == 0 {
+		options.MaxConnections = 8
+		options.MinStreams = 5
 	}
 	client, err := NewClient(ctx, options)
 	if err != nil {
 		return nil, err
 	}
-	return &MultiplexClient{
-		maxConnections: maxConnections,
-		minStreams:     minStreams,
-		maxStreams:     maxStreams,
-		ctx:            ctx,
-		options:        options,
-		clients:        []*Client{client},
-	}, nil
+	pool := &MultiplexClient{ctx: ctx, options: options, clients: []*Client{client}}
+	client.pool = pool
+	return pool, nil
 }
 
 func (c *MultiplexClient) Dial(ctx context.Context, host string) (net.Conn, error) {
-	t, err := c.getClient()
+	t, err := c.acquire()
 	if err != nil {
 		return nil, err
 	}
 	return t.Dial(ctx, host)
 }
 
+func (c *MultiplexClient) DialPacket(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	t, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := t.openPacket(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	return &boundPacketConn{conn}, nil
+}
+
 func (c *MultiplexClient) ListenPacket(ctx context.Context) (net.PacketConn, error) {
-	t, err := c.getClient()
+	t, err := c.acquire()
 	if err != nil {
 		return nil, err
 	}
 	return t.ListenPacket(ctx)
 }
 
-func (c *MultiplexClient) Reset() {
-	c.mutex.Lock()
-	clients := c.clients
-	c.clients = nil
-	c.mutex.Unlock()
-	for _, t := range clients {
-		_ = t.Close()
+func (c *MultiplexClient) SetKeepIdleConnections(keep bool) {
+	c.dropIdle.Store(!keep)
+	if !keep {
+		c.CloseIdleConnections()
 	}
 }
 
-func (c *MultiplexClient) Close() error {
+func (c *MultiplexClient) CloseIdleConnections() {
 	c.mutex.Lock()
-	c.closed = true
+	var idle []*Client
+	active := c.clients[:0]
+	for _, client := range c.clients {
+		if client.count.Load() == 0 {
+			idle = append(idle, client)
+		} else {
+			active = append(active, client)
+		}
+	}
+	clear(c.clients[len(active):])
+	c.clients = active
+	c.mutex.Unlock()
+	for _, client := range idle {
+		_ = client.Close()
+	}
+}
+
+func (c *MultiplexClient) Reset() { _ = c.closeClients(false) }
+
+func (c *MultiplexClient) Close() error { return c.closeClients(true) }
+
+func (c *MultiplexClient) closeClients(permanent bool) error {
+	c.mutex.Lock()
+	c.closed = c.closed || permanent
 	clients := c.clients
 	c.clients = nil
 	c.mutex.Unlock()
 	var errs []error
-	for _, t := range clients {
-		if err := t.Close(); err != nil {
+	for _, client := range clients {
+		if err := client.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (c *MultiplexClient) getClient() (*Client, error) {
+func (c *MultiplexClient) acquire() (*Client, error) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	client, err := c.getClientLocked()
+	if err == nil {
+		// Idle cleanup must not race a pending CONNECT.
+		client.count.Add(1)
+	}
+	return client, err
+}
+
+func (c *MultiplexClient) getClientLocked() (*Client, error) {
 	if c.closed {
 		return nil, net.ErrClosed
 	}
-	n := 0
-	var deadClients []*Client
-	for _, t := range c.clients {
-		if t.ctx.Err() == nil {
-			c.clients[n] = t
-			n++
-		} else {
-			deadClients = append(deadClients, t)
-		}
-	}
-	clear(c.clients[n:])
-	c.clients = c.clients[:n]
-	for _, t := range deadClients {
-		_ = t.Close()
-	}
-
-	var transport *Client
-	for _, t := range c.clients {
-		if transport == nil || t.count.Load() < transport.count.Load() {
-			transport = t
-		}
-	}
-	if transport == nil {
-		return c.newClientLocked()
-	}
-	numStreams := int(transport.count.Load())
-	if numStreams == 0 {
-		return transport, nil
-	}
-	if c.maxConnections > 0 {
-		if len(c.clients) >= c.maxConnections || numStreams < c.minStreams {
-			return transport, nil
-		}
-	} else if c.maxStreams > 0 {
-		if numStreams < c.maxStreams {
-			return transport, nil
-		}
-	} else {
-		return transport, nil
-	}
-	newTransport, err := c.newClientLocked()
-	if err != nil && transport != nil {
-		return transport, nil
-	}
-	return newTransport, err
-}
-
-func (c *MultiplexClient) newClientLocked() (*Client, error) {
-	t, err := NewClient(c.ctx, c.options)
-	if err != nil {
+	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
-	c.clients = append(c.clients, t)
-	return t, nil
+	var best *Client
+	live := c.clients[:0]
+	for _, client := range c.clients {
+		if client.ctx.Err() != nil {
+			_ = client.Close()
+			continue
+		}
+		live = append(live, client)
+		if best == nil || client.count.Load() < best.count.Load() {
+			best = client
+		}
+	}
+	clear(c.clients[len(live):])
+	c.clients = live
+	if best != nil {
+		// max_connections caps the pool. max_streams is the preferred
+		// threshold for adding a connection when both options are set.
+		limit := c.options.MaxConnections
+		threshold := c.options.MaxStreams
+		if threshold <= 0 && limit > 0 {
+			threshold = max(1, c.options.MinStreams)
+		}
+		if threshold <= 0 || (limit > 0 && len(live) >= limit) || best.count.Load() < int64(threshold) {
+			return best, nil
+		}
+	}
+	client, err := NewClient(c.ctx, c.options)
+	if err != nil {
+		if best != nil {
+			return best, nil
+		}
+		return nil, err
+	}
+	client.pool = c
+	c.clients = append(c.clients, client)
+	return client, nil
 }

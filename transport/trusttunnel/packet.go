@@ -14,278 +14,163 @@ import (
 	"github.com/sagernet/sing/common/rw"
 )
 
+const (
+	replyHeader   = 4 + 2*18
+	requestHeader = replyHeader + 1 // app name length
+)
+
 var (
-	_ N.NetPacketConn = (*clientPacketConn)(nil)
-	_ N.FrontHeadroom = (*clientPacketConn)(nil)
-	_ N.NetPacketConn = (*serverPacketConn)(nil)
-	_ N.FrontHeadroom = (*serverPacketConn)(nil)
+	_ N.NetPacketConn    = (*clientPacketConn)(nil)
+	_ N.PacketReadWaiter = (*udpFlow)(nil)
 )
 
 type clientPacketConn struct {
-	httpConn
+	*httpConn
 	readMtx    sync.Mutex
+	header     [replyHeader]byte
 	paddingMin int
 	paddingMax int
 }
 
-func (u *clientPacketConn) FrontHeadroom() int {
-	return 41 + u.paddingMax
+// Connected UDP reads discard the source. Avoid constructing a net.UDPAddr
+// and its IP slice for every datagram.
+type boundPacketConn struct{ *clientPacketConn }
+
+func (u *boundPacketConn) Read(p []byte) (int, error) {
+	b := buf.With(p)
+	if _, err := u.ReadPacket(b); err != nil {
+		return 0, err
+	}
+	return b.Len(), nil
 }
 
-func (u *clientPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	err = u.waitCreated()
+func (u *boundPacketConn) Write(p []byte) (int, error) {
+	return u.WriteTo(p, u.remoteAddr)
+}
+
+func (u *clientPacketConn) FrontHeadroom() int { return requestHeader + u.paddingMax }
+
+func decodeEndpoint(b []byte) M.Socksaddr {
+	return M.Socksaddr{Addr: parse16BytesIP([16]byte(b)).Unmap(), Port: binary.BigEndian.Uint16(b[16:])}
+}
+
+func encodeEndpoint(addr M.Socksaddr) (out [18]byte) {
+	ip := buildPaddingIP(addr.Addr.Unmap())
+	copy(out[:], ip[:])
+	binary.BigEndian.PutUint16(out[16:], addr.Port)
+	return
+}
+
+func payloadSize(header []byte, appLen int) (int, error) {
+	// Both lengths exclude the four-byte length field.
+	length := binary.BigEndian.Uint32(header)
+	overhead := uint32(len(header) - 4 + appLen)
+	if length < overhead || length > overhead+math.MaxUint16 {
+		return 0, E.New("invalid trusttunnel packet length: ", length)
+	}
+	return int(length - overhead), nil
+}
+
+func (u *clientPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	u.readMtx.Lock()
+	defer u.readMtx.Unlock()
+	if u.closed.Load() {
+		return M.Socksaddr{}, net.ErrClosed
+	}
+	h := u.header[:]
+	if _, err := io.ReadFull(u.body, h); err != nil {
+		return M.Socksaddr{}, err
+	}
+	size, err := payloadSize(h, 0)
 	if err != nil {
 		return M.Socksaddr{}, err
 	}
-	return u.readPacketFromServer(buffer)
+	if buffer.FreeLen() < size {
+		if err := rw.SkipN(u.body, size); err != nil {
+			return M.Socksaddr{}, err
+		}
+		return M.Socksaddr{}, io.ErrShortBuffer
+	}
+	_, err = buffer.ReadFullFrom(u.body, size)
+	if err == nil {
+		u.client.recordRead()
+	}
+	return decodeEndpoint(h[4:22]), err
 }
 
-func (u *clientPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	buffer := buf.With(p)
-	destination, err := u.ReadPacket(buffer)
+func (u *clientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	b := buf.With(p)
+	addr, err := u.ReadPacket(b)
 	if err != nil {
 		return 0, nil, err
 	}
-	if destination.Addr.IsValid() {
-		addr = destination.UDPAddr()
-	} else {
-		addr = destination
-	}
-	return buffer.Len(), addr, nil
+	return b.Len(), addr.UDPAddr(), nil
 }
 
-func (u *clientPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	return u.writePacketToServer(buffer, destination)
-}
-
-func (u *clientPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	err = u.WritePacket(buf.As(p), M.SocksaddrFromNet(addr))
-	if err != nil {
+func (u *clientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if err := u.WritePacket(buf.As(p), M.SocksaddrFromNet(addr)); err != nil {
 		return 0, err
 	}
 	return len(p), nil
 }
 
-func (u *clientPacketConn) readPacketFromServer(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	u.readMtx.Lock()
-	defer u.readMtx.Unlock()
-
-	u.mtx.Lock()
-	if u.closed || u.body == nil {
-		u.mtx.Unlock()
-		return destination, net.ErrClosed
+func (u *clientPacketConn) WritePacket(b *buf.Buffer, dst M.Socksaddr) error {
+	if !dst.IsIP() {
+		b.Release()
+		return E.New("UDP destination must be an IP address")
 	}
-	body := u.body
-	u.mtx.Unlock()
-
-	var header [40]byte
-	_, err = io.ReadFull(body, header[:])
-	if err != nil {
-		return
-	}
-	length := binary.BigEndian.Uint32(header[0:4])
-	if length < 36 {
-		return destination, E.New("invalid trusttunnel packet length: ", length)
-	}
-
-	var srcIP [16]byte
-	copy(srcIP[:], header[4:20])
-	destination.Addr = parse16BytesIP(srcIP)
-	destination.Port = binary.BigEndian.Uint16(header[20:22])
-
-	payloadLen := int(length) - 36
-	if payloadLen < 0 || payloadLen > math.MaxUint16 {
-		return destination, E.New("invalid trusttunnel payload length: ", payloadLen)
-	}
-
-	if buffer.FreeLen() < payloadLen {
-		if skipErr := rw.SkipN(body, payloadLen); skipErr != nil {
-			return destination, skipErr
-		}
-		return destination, io.ErrShortBuffer
-	}
-
-	_, err = buffer.ReadFullFrom(body, payloadLen)
-	return
+	pad := min(randomUDPPaddingLength(u.paddingMin, u.paddingMax), MaxUDPPadding)
+	return u.writeDatagram(b, [18]byte{}, encodeEndpoint(dst), requestHeader+pad)
 }
 
-func (u *clientPacketConn) writePacketToServer(buffer *buf.Buffer, destination M.Socksaddr) error {
-	defer buffer.Release()
-	if !destination.IsIP() {
-		return E.New("only support IP")
+// Send a whole datagram in one Write, including when WriteTo supplies no
+// headroom. This also keeps concurrent frames atomic on the HTTP stream.
+func (h *httpConn) writeDatagram(b *buf.Buffer, src, dst [18]byte, headerLen int) error {
+	defer b.Release()
+	if b.Len() > math.MaxUint16 {
+		return E.New("UDP payload too large")
 	}
-	payloadLen := buffer.Len()
-	if payloadLen > math.MaxUint16 {
-		return E.New("payload too large")
-	}
-
-	var padBuf [MaxUDPPadding]byte
-	var appBytes []byte
-	if u.paddingMax > 0 {
-		padLen := randomUDPPaddingLength(u.paddingMin, u.paddingMax)
-		if padLen > MaxUDPPadding {
-			padLen = MaxUDPPadding
-		}
-		if padLen > 0 {
-			appBytes = padBuf[:padLen]
-			fillRandomASCII(appBytes)
-		}
-	}
-	appLen := len(appBytes)
-
-	headerLen := 41 + appLen
-	lengthField := uint32(37 + appLen + payloadLen)
-	destIP := buildPaddingIP(destination.Addr)
-
-	if buffer.Start() >= headerLen {
-		h := buffer.ExtendHeader(headerLen)
-		binary.BigEndian.PutUint32(h[0:4], lengthField)
-		clear(h[4:20])                          // Src IP = 0
-		binary.BigEndian.PutUint16(h[20:22], 0) // Src Port = 0
-		copy(h[22:38], destIP[:])               // Dst IP
-		binary.BigEndian.PutUint16(h[38:40], destination.Port)
-		h[40] = uint8(appLen)
-		if appLen > 0 {
-			copy(h[41:41+appLen], appBytes)
-		}
-		return u.writeChunks(buffer.Bytes())
-	}
-
-	var fixedHeader [41]byte
-	binary.BigEndian.PutUint32(fixedHeader[0:4], lengthField)
-	// fixedHeader[4:22] is zero
-	copy(fixedHeader[22:38], destIP[:])
-	binary.BigEndian.PutUint16(fixedHeader[38:40], destination.Port)
-	fixedHeader[40] = uint8(appLen)
-
-	if appLen > 0 {
-		return u.writeChunks(fixedHeader[:], appBytes, buffer.Bytes())
-	}
-	return u.writeChunks(fixedHeader[:], buffer.Bytes())
-}
-
-type serverPacketConn struct {
-	httpConn
-	readMtx sync.Mutex
-}
-
-func (u *serverPacketConn) FrontHeadroom() int {
-	return 40
-}
-
-func (u *serverPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	err = u.waitCreated()
-	if err != nil {
-		return M.Socksaddr{}, err
-	}
-	return u.readPacketFromClient(buffer)
-}
-
-func (u *serverPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	buffer := buf.With(p)
-	destination, err := u.ReadPacket(buffer)
-	if err != nil {
-		return 0, nil, err
-	}
-	if destination.Addr.IsValid() {
-		addr = destination.UDPAddr()
+	var frame []byte
+	if b.Start() >= headerLen {
+		b.ExtendHeader(headerLen)
+		frame = b.Bytes()
 	} else {
-		addr = destination
+		frame = buf.Get(headerLen + b.Len())
+		defer buf.Put(frame)
+		copy(frame[headerLen:], b.Bytes())
 	}
-	return buffer.Len(), addr, nil
+	binary.BigEndian.PutUint32(frame, uint32(len(frame)-4))
+	copy(frame[4:22], src[:])
+	copy(frame[22:40], dst[:])
+	if headerLen >= requestHeader {
+		frame[40] = byte(headerLen - requestHeader)
+		fillRandomASCII(frame[requestHeader:headerLen])
+	}
+	_, err := h.writeFlush(frame)
+	return err
 }
 
-func (u *serverPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	return u.writePacketToClient(buffer, destination)
-}
-
-func (u *serverPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	err = u.WritePacket(buf.As(p), M.SocksaddrFromNet(addr))
+// Only the stream dispatcher reads requests. Allocate the payload once
+// and pass ownership straight to the corresponding flow.
+func readDatagram(r io.Reader, h *[requestHeader]byte) (udpPair, *buf.Buffer, error) {
+	if _, err := io.ReadFull(r, h[:]); err != nil {
+		return udpPair{}, nil, err
+	}
+	appLen := int(h[40])
+	size, err := payloadSize(h[:], appLen)
 	if err != nil {
-		return 0, err
+		return udpPair{}, nil, err
 	}
-	return len(p), nil
-}
-
-func (u *serverPacketConn) readPacketFromClient(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	u.readMtx.Lock()
-	defer u.readMtx.Unlock()
-
-	u.mtx.Lock()
-	if u.closed || u.body == nil {
-		u.mtx.Unlock()
-		return destination, net.ErrClosed
-	}
-	body := u.body
-	u.mtx.Unlock()
-
-	var header [41]byte
-	_, err = io.ReadFull(body, header[:])
-	if err != nil {
-		return
-	}
-	length := binary.BigEndian.Uint32(header[0:4])
-	appLen := int(header[40])
-	if length < uint32(37+appLen) {
-		return destination, E.New("invalid trusttunnel packet length: ", length)
-	}
-
-	var dstIP [16]byte
-	copy(dstIP[:], header[22:38])
-	destination.Addr = parse16BytesIP(dstIP)
-	destination.Port = binary.BigEndian.Uint16(header[38:40])
-
+	pair := udpPair{client: [18]byte(h[4:22]), target: decodeEndpoint(h[22:40])}
 	if appLen > 0 {
-		err = rw.SkipN(body, appLen)
-		if err != nil {
-			return destination, err
+		if err := rw.SkipN(r, appLen); err != nil {
+			return udpPair{}, nil, err
 		}
 	}
-
-	payloadLen := int(length) - 37 - appLen
-	if payloadLen < 0 || payloadLen > math.MaxUint16 {
-		return destination, E.New("invalid trusttunnel payload length: ", payloadLen)
+	packet := buf.NewSize(size)
+	if _, err := packet.ReadFullFrom(r, size); err != nil {
+		packet.Release()
+		return udpPair{}, nil, err
 	}
-
-	if buffer.FreeLen() < payloadLen {
-		if skipErr := rw.SkipN(body, payloadLen); skipErr != nil {
-			return destination, skipErr
-		}
-		return destination, io.ErrShortBuffer
-	}
-
-	_, err = buffer.ReadFullFrom(body, payloadLen)
-	return
-}
-
-func (u *serverPacketConn) writePacketToClient(buffer *buf.Buffer, source M.Socksaddr) error {
-	defer buffer.Release()
-	if !source.IsIP() {
-		return E.New("only support IP")
-	}
-	payloadLen := buffer.Len()
-	if payloadLen > math.MaxUint16 {
-		return E.New("payload too large")
-	}
-
-	const headerLen = 40
-	lengthField := uint32(36 + payloadLen)
-	srcIP := buildPaddingIP(source.Addr)
-
-	if buffer.Start() >= headerLen {
-		h := buffer.ExtendHeader(headerLen)
-		binary.BigEndian.PutUint32(h[0:4], lengthField)
-		copy(h[4:20], srcIP[:])
-		binary.BigEndian.PutUint16(h[20:22], source.Port)
-		clear(h[22:38])                         // Dst IP = 0
-		binary.BigEndian.PutUint16(h[38:40], 0) // Dst Port = 0
-		return u.writeChunks(buffer.Bytes())
-	}
-
-	var header [headerLen]byte
-	binary.BigEndian.PutUint32(header[0:4], lengthField)
-	copy(header[4:20], srcIP[:])
-	binary.BigEndian.PutUint16(header[20:22], source.Port)
-	// header[22:40] is zero
-	return u.writeChunks(header[:], buffer.Bytes())
+	return pair, packet, nil
 }

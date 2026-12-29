@@ -76,38 +76,30 @@ func checkSNI(allowed []string, sni string) bool {
 	return false
 }
 
-// sniMiddleware отклоняет запросы, SNI которых не входит в allowedSNI.
-// Используется только для QUIC/H3 — там r.TLS заполняет сам quic-go/http3,
-// надёжно. Для TCP SNI проверяется раньше, в serveConn (см. ниже).
-type sniMiddleware struct {
-	next            http.Handler
-	fallbackHandler http.Handler
-	allowedSNI      []string
-	logger          logger.ContextLogger
+func (h *Inbound) handlerForSNI(sni string) http.Handler {
+	if checkSNI(h.options.AllowedSNI, sni) {
+		return h.service
+	}
+	h.logger.Debug("trusttunnel: rejected SNI: ", sni)
+	return h.fallbackHandler
 }
 
-func newSNIMiddleware(next http.Handler, fallback http.Handler, allowed []string, log logger.ContextLogger) http.Handler {
-	if len(allowed) == 0 {
-		return next
+// HTTP/3 exposes TLS state on the request. HTTP/2 checks the connection once.
+func (h *Inbound) http3Handler() http.Handler {
+	if len(h.options.AllowedSNI) == 0 {
+		return h.service
 	}
-	return &sniMiddleware{next: next, fallbackHandler: fallback, allowedSNI: allowed, logger: log}
-}
-
-func (m *sniMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	sni := ""
-	if r.TLS != nil {
-		sni = r.TLS.ServerName
-	}
-	if !checkSNI(m.allowedSNI, sni) {
-		m.logger.Debug("trusttunnel: rejected SNI: ", sni)
-		if m.fallbackHandler != nil {
-			m.fallbackHandler.ServeHTTP(w, r)
-			return
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var sni string
+		if r.TLS != nil {
+			sni = r.TLS.ServerName
 		}
-		http.NotFound(w, r)
-		return
-	}
-	m.next.ServeHTTP(w, r)
+		if handler := h.handlerForSNI(sni); handler != nil {
+			handler.ServeHTTP(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
 }
 
 type Inbound struct {
@@ -124,22 +116,11 @@ type Inbound struct {
 	httpTLSConfig   tls.ServerConfig
 	http3TLSConfig  tls.ServerConfig
 	network         []string
-	// randomReloader: текущий набор проверок ClientHello.Random — статичные
-	// client_random_prefix ИЛИ секреты ротации client_random_prefix_secret
-	// (соединение принимается, если подходит под ЛЮБУЮ запись). Набор
-	// подменяется на лету при изменении файлов (см. Start/Close и
-	// common/tls/random_prefix_reload.go); nil, если проверка выключена.
-	// Один и тот же набор читают TCP/h2-путь (PrefixListener) и QUIC-путь
-	// (ServerClientRandomVerify).
-	randomReloader  *tls.RandomPrefixReloader
-	randomCancel    context.CancelFunc
-	randomPrefixLen int
-	// Общий ReplayCache для TCP (PrefixChecker) и QUIC (ServerClientRandomVerify),
-	// чтобы перехваченный ClientHello.Random нельзя было проиграть на другом транспорте.
-	replayCache *tls.ReplayCache
-	// conns — принятые TCP-соединения, прошедшие prefix-check: Close обязан их
-	// закрыть, иначе h2Server.ServeConn (блокируется на всю жизнь соединения)
-	// и записи в ResponseWriter переживают остановку inbound.
+	// Both listeners share the current prefix set and replay cache.
+	randomReloader *tls.RandomPrefixReloader
+	randomCancel   context.CancelFunc
+	replayCache    *tls.ReplayCache
+
 	connsMtx     sync.Mutex
 	conns        map[net.Conn]struct{}
 	connsClosed  bool
@@ -186,23 +167,18 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			Listen:  options.ListenOptions,
 		}),
 		randomReloader:  randomReloader,
-		randomPrefixLen: options.ClientRandomPrefixLen,
-		replayCache:     tls.NewReplayCache(),
+		fallbackHandler: createFallbackHandler(options.FallbackServer),
 	}
-	fallbackHandler := createFallbackHandler(options.FallbackServer)
-	h.fallbackHandler = fallbackHandler
-	service := trusttunnel.NewService(trusttunnel.ServiceOptions{
+	if randomReloader != nil {
+		h.replayCache = tls.NewReplayCache()
+	}
+	h.service = trusttunnel.NewService(trusttunnel.ServiceOptions{
 		Ctx:             ctx,
 		Logger:          logger,
 		Handler:         (*inboundHandler)(h),
-		FallbackHandler: fallbackHandler,
+		FallbackHandler: h.fallbackHandler,
 	})
-	userMap := make(map[string]string, len(options.Users))
-	for _, u := range options.Users {
-		userMap[u.Name] = u.Password
-	}
-	service.UpdateUsers(userMap)
-	h.service = service
+	h.UpdateUsers(options.Users)
 	return h, nil
 }
 
@@ -223,13 +199,6 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		go h.randomReloader.Run(reloadCtx, 0, h.logger)
 	}
 
-	// Для TCP SNI проверяется вручную в serveConn (см. ниже) — там надёжный
-	// источник данных (tlsConn.ConnectionState()), в отличие от r.TLS в
-	// net/http. sniMiddleware держим только для QUIC/H3: там r.TLS заполняет
-	// сам quic-go/http3, и это надёжно.
-	h3Handler := newSNIMiddleware(h.service, h.fallbackHandler, h.options.AllowedSNI, h.logger)
-
-	// ── TCP / HTTP2 ────────────────────────────────────────────────────
 	if common.Contains(h.network, N.NetworkTCP) {
 		var err error
 		h.httpTLSConfig, err = tls.NewServer(h.ctx, h.logger, common.PtrValueOrDefault(h.options.TLS))
@@ -240,9 +209,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		tcpProtos := common.Filter(h.httpTLSConfig.NextProtos(), func(p string) bool {
 			return p != "h3"
 		})
-		if len(tcpProtos) == 0 {
-			tcpProtos = []string{http2.NextProtoTLS}
-		} else if !common.Contains(tcpProtos, http2.NextProtoTLS) {
+		if !common.Contains(tcpProtos, http2.NextProtoTLS) {
 			tcpProtos = append([]string{http2.NextProtoTLS}, tcpProtos...)
 		}
 		h.httpTLSConfig.SetNextProtos(tcpProtos)
@@ -252,11 +219,10 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return err
 		}
 		// TCP: pre-TLS peek, проверяем bytes[11:43] ClientHello.Random до хендшейка.
-		var randomProvider tls.RandomPrefixProvider
+		var prefixChecker *obfs.PrefixChecker
 		if h.randomReloader != nil {
-			randomProvider = h.randomReloader
+			prefixChecker = obfs.NewPrefixChecker(rawListener.Addr(), h.randomReloader, h.options.ClientRandomPrefixLen, h.options.FallbackServer, int(h.options.FallbackSNIPort), h.replayCache, h.logger)
 		}
-		prefixChecker := obfs.NewPrefixChecker(rawListener.Addr(), randomProvider, h.options.ClientRandomPrefixLen, h.options.FallbackServer, int(h.options.FallbackSNIPort), h.replayCache, h.logger)
 		if err = h.httpTLSConfig.Start(); err != nil {
 			_ = rawListener.Close()
 			return err
@@ -273,7 +239,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			h.h2Server.ReadIdleTimeout = h.options.KeepAlivePeriod.Build()
 			h.h2Server.PingTimeout = 15 * time.Second
 		}
-		go h.acceptLoop(rawListener, prefixChecker, h.service)
+		go h.acceptLoop(rawListener, prefixChecker)
 	}
 
 	// ── UDP / HTTP3 (QUIC) ─────────────────────────────────────────────
@@ -308,7 +274,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			idleTimeout = trusttunnel.DefaultSessionTimeout * 2
 		}
 		h.http3Server = &http3.Server{
-			Handler:     h3Handler,
+			Handler:     h.http3Handler(),
 			IdleTimeout: idleTimeout,
 			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 				conn.SetCongestionControl(congestionControlFactory(conn))
@@ -324,7 +290,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		if h.randomReloader != nil {
 			reloader := h.randomReloader
-			length := tls.RandomPrefixLenOrDefault(h.randomPrefixLen)
+			length := tls.RandomPrefixLenOrDefault(h.options.ClientRandomPrefixLen)
 			replay := h.replayCache
 			quicConfig.ServerClientRandomVerify = func(random [32]byte, clientHello []byte) bool {
 				set := reloader.Current()
@@ -397,7 +363,7 @@ func (h *Inbound) Close() error {
 	)
 }
 
-func (h *Inbound) acceptLoop(rawListener net.Listener, checker *obfs.PrefixChecker, handler http.Handler) {
+func (h *Inbound) acceptLoop(rawListener net.Listener, checker *obfs.PrefixChecker) {
 	var delay time.Duration
 	for {
 		rawConn, err := rawListener.Accept()
@@ -433,42 +399,33 @@ func (h *Inbound) acceptLoop(rawListener net.Listener, checker *obfs.PrefixCheck
 				return
 			}
 			defer h.untrackConn(conn)
-			h.serveConn(conn, handler)
+			h.serveConn(conn)
 		}()
 	}
 }
 
-func (h *Inbound) serveConn(rawConn net.Conn, handler http.Handler) {
+func (h *Inbound) serveConn(rawConn net.Conn) {
 	ctx, cancel := context.WithTimeout(h.ctx, tlsHandshakeTimeout)
-	defer cancel()
 	tlsConn, err := tls.ServerHandshake(ctx, rawConn, h.httpTLSConfig)
+	cancel()
 	if err != nil {
 		h.logger.Debug("trusttunnel: TLS handshake failed: ", err)
 		rawConn.Close()
 		return
 	}
-	if !checkSNI(h.options.AllowedSNI, tlsConn.ConnectionState().ServerName) {
-		sni := tlsConn.ConnectionState().ServerName
-		h.logger.Debug("trusttunnel: rejected SNI: ", sni)
-		if h.fallbackHandler != nil && tlsConn.ConnectionState().NegotiatedProtocol == http2.NextProtoTLS {
-			h.h2Server.ServeConn(tlsConn, &http2.ServeConnOpts{
-				Context: h.ctx,
-				Handler: h.fallbackHandler,
-			})
-			return
-		}
+	state := tlsConn.ConnectionState()
+	if state.NegotiatedProtocol != http2.NextProtoTLS {
 		tlsConn.Close()
 		return
 	}
-	if tlsConn.ConnectionState().NegotiatedProtocol != http2.NextProtoTLS {
+	handler := h.handlerForSNI(state.ServerName)
+	if handler == nil {
 		tlsConn.Close()
 		return
 	}
-	h.h2Server.ServeConn(tlsConn, &http2.ServeConnOpts{
-		Context: h.ctx,
-		Handler: handler,
-	})
+	h.h2Server.ServeConn(tlsConn, &http2.ServeConnOpts{Context: h.ctx, Handler: handler})
 }
+
 func (h *Inbound) UpdateUsers(users []option.TrustTunnelUser) {
 	userMap := make(map[string]string, len(users))
 	for _, u := range users {
@@ -483,40 +440,32 @@ func (h *Inbound) Options() option.TrustTunnelInboundOptions {
 
 type inboundHandler Inbound
 
+func (h *inboundHandler) metadata(ctx context.Context, metadata M.Metadata, kind string) adapter.InboundContext {
+	user, _ := auth.UserFromContext[string](ctx)
+	if user != "" {
+		h.logger.InfoContext(ctx, "[", user, "] inbound ", kind, " to ", metadata.Destination)
+	} else {
+		h.logger.InfoContext(ctx, "inbound ", kind, " to ", metadata.Destination)
+	}
+	return adapter.InboundContext{
+		Inbound:     h.Tag(),
+		InboundType: h.Type(),
+		//nolint:staticcheck
+		InboundDetour: h.options.Detour,
+		Source:        metadata.Source,
+		Destination:   metadata.Destination,
+		User:          user,
+	}
+}
+
 func (h *inboundHandler) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
 	ctx = log.ContextWithNewID(ctx)
-	var inboundCtx adapter.InboundContext
-	inboundCtx.Inbound = h.Tag()
-	inboundCtx.InboundType = h.Type()
-	//nolint:staticcheck
-	inboundCtx.InboundDetour = h.listener.ListenOptions().Detour
-	inboundCtx.Source = metadata.Source
-	inboundCtx.Destination = metadata.Destination
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
-		inboundCtx.User = userName
-		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", inboundCtx.Destination)
-	} else {
-		h.logger.InfoContext(ctx, "inbound connection to ", inboundCtx.Destination)
-	}
-	h.router.RouteConnectionEx(ctx, conn, inboundCtx, nil)
+	h.router.RouteConnectionEx(ctx, conn, h.metadata(ctx, metadata, "connection"), nil)
 	return nil
 }
 
 func (h *inboundHandler) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata M.Metadata) error {
 	ctx = log.ContextWithNewID(ctx)
-	var inboundCtx adapter.InboundContext
-	inboundCtx.Inbound = h.Tag()
-	inboundCtx.InboundType = h.Type()
-	//nolint:staticcheck
-	inboundCtx.InboundDetour = h.listener.ListenOptions().Detour
-	inboundCtx.Source = metadata.Source
-	inboundCtx.Destination = metadata.Destination
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
-		inboundCtx.User = userName
-		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", inboundCtx.Destination)
-	} else {
-		h.logger.InfoContext(ctx, "inbound packet connection to ", inboundCtx.Destination)
-	}
-	h.router.RoutePacketConnectionEx(ctx, conn, inboundCtx, nil)
+	h.router.RoutePacketConnectionEx(ctx, conn, h.metadata(ctx, metadata, "packet connection"), nil)
 	return nil
 }

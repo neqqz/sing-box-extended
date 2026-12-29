@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
@@ -63,16 +64,10 @@ func TestUDPPacketFramingSpec(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pr, pw := io.Pipe()
 			client := &clientPacketConn{
-				httpConn:   httpConn{writer: pw, created: make(chan struct{})},
+				httpConn:   &httpConn{writer: pw},
 				paddingMin: tc.paddingMin,
 				paddingMax: tc.paddingMax,
 			}
-			close(client.created)
-
-			server := &serverPacketConn{
-				httpConn: httpConn{body: pr, created: make(chan struct{})},
-			}
-			close(server.created)
 
 			dest := M.ParseSocksaddr(tc.dest)
 			payload := []byte("hello trusttunnel udp")
@@ -84,13 +79,12 @@ func TestUDPPacketFramingSpec(t *testing.T) {
 				_ = pw.Close()
 			}()
 
-			// Verify wire format directly via serverPacketConn decoder.
-			recv := buf.NewPacket()
-			defer recv.Release()
-			gotDest, err := server.ReadPacket(recv)
+			pair, recv, err := readDatagram(pr, new([requestHeader]byte))
 			if err != nil {
-				t.Fatalf("server.ReadPacket: %v", err)
+				t.Fatal(err)
 			}
+			defer recv.Release()
+			gotDest := pair.target
 			if err := <-writeErr; err != nil {
 				t.Fatalf("client.WritePacket: %v", err)
 			}
@@ -107,11 +101,10 @@ func TestUDPPacketFramingSpec(t *testing.T) {
 func TestUDPPacketClientWireHeaderLayout(t *testing.T) {
 	var wire bytes.Buffer
 	client := &clientPacketConn{
-		httpConn:   httpConn{writer: &wire, created: make(chan struct{})},
+		httpConn:   &httpConn{writer: &wire},
 		paddingMin: 12,
 		paddingMax: 12,
 	}
-	close(client.created)
 
 	dest := M.ParseSocksaddr("9.9.9.9:53")
 	payload := []byte("abc")
@@ -136,5 +129,97 @@ func TestUDPPacketClientWireHeaderLayout(t *testing.T) {
 	}
 	if !bytes.Equal(raw[41+12:], payload) {
 		t.Fatalf("payload = %q, want %q", raw[41+12:], payload)
+	}
+}
+
+func TestConcurrentCloseWaitsForCancel(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	conn := &httpConn{
+		body: io.NopCloser(bytes.NewReader(nil)),
+		done: make(chan struct{}),
+		cancelFn: func() {
+			close(entered)
+			<-release
+		},
+	}
+	go conn.Close()
+	<-entered
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		_ = conn.Close()
+	}()
+	<-started
+	select {
+	case <-conn.done:
+		t.Error("HTTP handler can return before cancellation finishes")
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-conn.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not finish")
+	}
+}
+
+func TestUDPShortBufferKeepsNextFrame(t *testing.T) {
+	var wire bytes.Buffer
+	h := &httpConn{writer: &wire}
+	addr := M.ParseSocksaddr("192.0.2.1:53")
+	for _, data := range []string{"too long", "ok", ""} {
+		if err := h.writeDatagram(buf.As([]byte(data)), encodeEndpoint(addr), [18]byte{}, replyHeader); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := &clientPacketConn{httpConn: &httpConn{body: io.NopCloser(&wire)}}
+	b := make([]byte, 2)
+	if _, _, err := c.ReadFrom(b); err != io.ErrShortBuffer {
+		t.Fatalf("short buffer: %v", err)
+	}
+	for _, want := range []string{"ok", ""} {
+		n, source, err := c.ReadFrom(b)
+		if err != nil || source.String() != addr.String() || string(b[:n]) != want {
+			t.Fatalf("got %q from %v, %v", b[:n], source, err)
+		}
+	}
+}
+
+func BenchmarkUDPWrite(b *testing.B) {
+	for _, tc := range []struct {
+		name     string
+		headroom int
+	}{{"plain", 0}, {"headroom", 41}} {
+		b.Run(tc.name, func(b *testing.B) {
+			c := &clientPacketConn{httpConn: &httpConn{writer: io.Discard}}
+			dst := M.ParseSocksaddr("192.0.2.1:53")
+			packet := buf.With(make([]byte, tc.headroom+1200))
+			b.ReportAllocs()
+			for b.Loop() {
+				packet.Resize(tc.headroom, 1200)
+				if err := c.WritePacket(packet, dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkUDPBoundRead(b *testing.B) {
+	var wire bytes.Buffer
+	h := &httpConn{writer: &wire}
+	addr := M.ParseSocksaddr("192.0.2.1:53")
+	packet := make([]byte, 1200)
+	if err := h.writeDatagram(buf.As(packet), encodeEndpoint(addr), [18]byte{}, replyHeader); err != nil {
+		b.Fatal(err)
+	}
+	r := bytes.NewReader(wire.Bytes())
+	conn := &boundPacketConn{&clientPacketConn{httpConn: &httpConn{body: io.NopCloser(r), remoteAddr: addr}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		r.Reset(wire.Bytes())
+		if n, err := conn.Read(packet); err != nil || n != len(packet) {
+			b.Fatal(n, err)
+		}
 	}
 }

@@ -120,6 +120,10 @@ func TestNewOutboundRejectsKernelTLSOnQUIC(t *testing.T) {
 }
 
 func TestTrustTunnelLoopbackE2E(t *testing.T) {
+	testLoopback(t, false)
+}
+
+func testLoopback(t *testing.T, useUTLS bool) {
 	const (
 		sni    = "tt.example.test"
 		secret = "00112233445566778899aabbccddeeff"
@@ -133,6 +137,10 @@ func TestTrustTunnelLoopbackE2E(t *testing.T) {
 	defer cancel()
 
 	listenAddr := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+	var prefixes badoption.Listable[string]
+	if useUTLS {
+		prefixes = badoption.Listable[string]{secret}
+	}
 	inb, err := NewInbound(ctx, &echoRouter{}, logger, "tt-in", option.TrustTunnelInboundOptions{
 		ListenOptions: option.ListenOptions{
 			Listen:     &listenAddr,
@@ -147,7 +155,7 @@ func TestTrustTunnelLoopbackE2E(t *testing.T) {
 		},
 		Users:                    []option.TrustTunnelUser{{Name: user, Password: pass}},
 		Network:                  option.NetworkList(N.NetworkTCP + "\n" + N.NetworkUDP),
-		ClientRandomPrefixSecret: badoption.Listable[string]{secret},
+		ClientRandomPrefixSecret: prefixes,
 		ClientRandomPrefixLen:    8,
 		AllowedSNI:               []string{"TT.EXAMPLE.TEST"},
 	})
@@ -183,9 +191,9 @@ func TestTrustTunnelLoopbackE2E(t *testing.T) {
 						Enabled:                    true,
 						ServerName:                 sni,
 						CertificatePublicKeySHA256: [][]byte{pubHash},
-						ClientRandomPrefixSecret:   badoption.Listable[string]{secret},
+						ClientRandomPrefixSecret:   prefixes,
 						ClientRandomPrefixLen:      8,
-						UTLS:                       &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome"},
+						UTLS:                       &option.OutboundUTLSOptions{Enabled: useUTLS, Fingerprint: "chrome"},
 					},
 				},
 			})
@@ -206,6 +214,7 @@ func TestTrustTunnelLoopbackE2E(t *testing.T) {
 				t.Fatalf("DialContext TCP: %v", err)
 			}
 			defer conn.Close()
+			out.(adapter.IdleConnectionKeeper).CloseIdleConnections()
 			want := []byte("hello trusttunnel " + tc.name)
 			if _, err := conn.Write(want); err != nil {
 				t.Fatalf("TCP Write: %v", err)
@@ -224,18 +233,43 @@ func TestTrustTunnelLoopbackE2E(t *testing.T) {
 				t.Fatalf("ListenPacket UDP: %v", err)
 			}
 			defer pconn.Close()
+			out.(adapter.IdleConnectionKeeper).CloseIdleConnections()
 			udpPayload := []byte("udp-echo-" + tc.name)
 			udpDest := &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53}
 			if _, err := pconn.WriteTo(udpPayload, udpDest); err != nil {
 				t.Fatalf("UDP WriteTo: %v", err)
 			}
 			udpBuf := make([]byte, 256)
-			n, _, err := pconn.ReadFrom(udpBuf)
+			n, addr, err := pconn.ReadFrom(udpBuf)
 			if err != nil {
 				t.Fatalf("UDP ReadFrom: %v", err)
 			}
+			if addr.String() != udpDest.String() {
+				t.Fatalf("UDP source = %v, want %v", addr, udpDest)
+			}
 			if !bytes.Equal(udpBuf[:n], udpPayload) {
 				t.Fatalf("UDP echo = %q, want %q", udpBuf[:n], udpPayload)
+			}
+			pconn.Close()
+			conn.Close()
+			out.(adapter.IdleConnectionKeeper).CloseIdleConnections()
+
+			// A connected UDP socket must work on a fresh session after cleanup.
+			peer := M.SocksaddrFromNet(udpDest)
+			bound, err := out.DialContext(dialCtx, N.NetworkUDP, peer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer bound.Close()
+			if bound.RemoteAddr() != peer {
+				t.Fatalf("unexpected UDP peer %v", bound.RemoteAddr())
+			}
+			if _, err := bound.Write(udpPayload); err != nil {
+				t.Fatal(err)
+			}
+			n, err = bound.Read(udpBuf)
+			if err != nil || !bytes.Equal(udpBuf[:n], udpPayload) {
+				t.Fatalf("connected UDP echo = %q, %v", udpBuf[:n], err)
 			}
 		})
 	}

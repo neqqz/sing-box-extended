@@ -1,0 +1,175 @@
+package trusttunnel
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"net"
+	"os"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+// Build frames independently of the Go client, which sends a zero source.
+func TestUDPReorderedReplies(t *testing.T) {
+	var request, replies bytes.Buffer
+	clients := [][18]byte{
+		{12: 192, 0, 2, 1, 0x12, 0x34},
+		{12: 192, 0, 2, 1, 0x12, 0x35},
+		{0: 0x20, 1, 0xd, 0xb8, 15: 1, 0x12, 0x34},
+		{},
+	}
+	target := [18]byte{12: 198, 51, 100, 2, 0, 53}
+	for i, client := range clients {
+		request.Write([]byte{0, 0, 0, 41})
+		request.Write(client[:])
+		request.Write(target[:])
+		request.Write([]byte{2, 't', 't', byte(i), 42})
+	}
+	stream := &httpConn{writer: &replies}
+	mux := &udpMux{stream: stream, flows: make(map[udpPair]*udpFlow)}
+	defer mux.close()
+	var flows []*udpFlow
+	for i := range clients {
+		pair, packet, err := readDatagram(&request, new([requestHeader]byte))
+		if err != nil {
+			t.Fatal(err)
+		}
+		flow := mux.enqueue(pair, packet)
+		if flow == nil {
+			t.Fatalf("flow %d was merged", i)
+		}
+		flows = append(flows, flow)
+	}
+	for i := len(flows) - 1; i >= 0; i-- {
+		packet := buf.With(make([]byte, 42))
+		if i%2 == 0 {
+			packet.Resize(40, 0)
+		}
+		addr, err := flows[i].ReadPacket(packet)
+		if err != nil || addr != M.ParseSocksaddr("198.51.100.2:53") || !bytes.Equal(packet.Bytes(), []byte{byte(i), 42}) {
+			t.Fatalf("read %d: %v %x %v", i, addr, packet.Bytes(), err)
+		}
+		if err := flows[i].WritePacket(packet, addr); err != nil {
+			t.Fatal(err)
+		}
+		raw := replies.Next(42)
+		if len(raw) != 42 || binary.BigEndian.Uint32(raw) != 38 || !bytes.Equal(raw[4:22], target[:]) || !bytes.Equal(raw[22:40], clients[i][:]) || !bytes.Equal(raw[40:], []byte{byte(i), 42}) {
+			t.Fatalf("reply %d: %x", i, raw)
+		}
+		if err := flows[i].Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mux.queued.Load() != 0 || len(mux.flows) != 0 || replies.Len() != 0 {
+		t.Fatal("unexpected pending data or flows")
+	}
+}
+
+func TestUDPFlowLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mux := &udpMux{flows: make(map[udpPair]*udpFlow)}
+		defer mux.close()
+		a := udpPair{target: M.ParseSocksaddr("192.0.2.1:53")}
+		b := udpPair{target: M.ParseSocksaddr("192.0.2.1:443")}
+		first := mux.enqueue(a, buf.As([]byte("hello")))
+		second := mux.enqueue(b, buf.As([]byte("other")))
+		if first == nil || second == nil {
+			t.Fatal("different destinations must not share a flow")
+		}
+		time.Sleep(udpFlowTimeout / 2)
+		if mux.enqueue(b, buf.As([]byte("again"))) != nil {
+			t.Fatal("unexpected new flow")
+		}
+		time.Sleep(udpFlowTimeout/2 + time.Second)
+		synctest.Wait()
+		packet := buf.With(make([]byte, 5))
+		if _, err := first.ReadPacket(packet); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("idle read: %v", err)
+		}
+		if _, err := second.ReadPacket(packet); err != nil || string(packet.Bytes()) != "other" {
+			t.Fatalf("active read: %v", err)
+		}
+		next := mux.enqueue(a, buf.As([]byte("new")))
+		if next == nil || next == first {
+			t.Fatal("failed to reopen expired flow")
+		}
+		_ = first.Close()
+		packet.Reset()
+		if _, err := next.ReadPacket(packet); err != nil || string(packet.Bytes()) != "new" {
+			t.Fatalf("replacement read: %v", err)
+		}
+		_ = next.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := next.ReadPacket(packet); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("deadline: %v", err)
+		}
+		mux.close()
+		if mux.queued.Load() != 0 {
+			t.Fatal("queue not drained")
+		}
+	})
+}
+
+func TestUDPFlowQueueIsolation(t *testing.T) {
+	mux := &udpMux{flows: make(map[udpPair]*udpFlow)}
+	defer mux.close()
+	a := udpPair{target: M.ParseSocksaddr("192.0.2.1:53")}
+	b := udpPair{target: M.ParseSocksaddr("192.0.2.1:54")}
+	slow := mux.enqueue(a, buf.As([]byte{1}))
+	for range cap(slow.packets) {
+		mux.enqueue(a, buf.As([]byte{2}))
+	}
+	packet := buf.NewSize(1200)
+	packet.Extend(1200)
+	active := mux.enqueue(b, packet)
+	if active == nil {
+		t.Fatal("full queue blocked another destination")
+	}
+	received, dst, err := active.WaitReadPacket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer received.Release()
+	if received != packet || dst != b.target {
+		t.Fatal("packet was copied or delivered to the wrong destination")
+	}
+	mux.close()
+	if mux.queued.Load() != 0 {
+		t.Fatal("queue was not drained")
+	}
+}
+
+func TestUDPIdleTimerReuse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mux := &udpMux{flows: make(map[udpPair]*udpFlow)}
+		defer mux.close()
+		a := udpPair{target: M.ParseSocksaddr("192.0.2.1:53")}
+		b := udpPair{target: M.ParseSocksaddr("192.0.2.1:443")}
+		first := mux.enqueue(a, buf.As(nil))
+		timer := mux.timer
+		time.Sleep(udpFlowTimeout / 2)
+		first.Close()
+		mux.enqueue(a, buf.As(nil))
+		mux.enqueue(b, buf.As(nil))
+		if timer == nil || timer != mux.timer {
+			t.Fatal("expected one timer per stream")
+		}
+		expectFlows := func(want int) {
+			t.Helper()
+			synctest.Wait()
+			mux.mu.Lock()
+			defer mux.mu.Unlock()
+			if len(mux.flows) != want {
+				t.Fatalf("got %d flows, want %d", len(mux.flows), want)
+			}
+		}
+		time.Sleep(udpFlowTimeout/2 + time.Second)
+		expectFlows(2)
+		time.Sleep(udpFlowTimeout / 2)
+		expectFlows(0)
+	})
+}

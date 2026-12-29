@@ -1,0 +1,138 @@
+package trusttunnel
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"sync"
+	"testing"
+
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+// Measure stream setup and teardown independently of TLS and network latency.
+func BenchmarkTunnelStream(b *testing.B) {
+	pool, err := NewMultiplexClient(b.Context(), ClientOptions{MaxConnections: 1})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer pool.Close()
+	pool.clients[0].roundTripper = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	b.ReportAllocs()
+	for b.Loop() {
+		conn, err := pool.Dial(b.Context(), "192.0.2.1:443")
+		if err != nil {
+			b.Fatal(err)
+		}
+		conn.Close()
+	}
+}
+
+type closeHandler struct{}
+
+func (closeHandler) NewConnection(_ context.Context, conn net.Conn, _ M.Metadata) error {
+	return conn.Close()
+}
+
+func (closeHandler) NewPacketConnection(_ context.Context, conn N.PacketConn, _ M.Metadata) error {
+	return conn.Close()
+}
+
+type discardResponse struct{}
+
+func (discardResponse) Header() http.Header         { return nil }
+func (discardResponse) WriteHeader(int)             {}
+func (discardResponse) Write(p []byte) (int, error) { return len(p), nil }
+
+func BenchmarkServerStream(b *testing.B) {
+	s := NewService(ServiceOptions{Handler: closeHandler{}})
+	defer s.Close()
+	s.UpdateUsers(map[string]string{"user": "test"})
+	req := (&http.Request{
+		Method:     http.MethodConnect,
+		Header:     http.Header{"Proxy-Authorization": {buildAuth("user", "test")}},
+		Host:       "192.0.2.1:443",
+		RemoteAddr: "192.0.2.2:1234",
+		Body:       http.NoBody,
+	}).WithContext(b.Context())
+	b.ReportAllocs()
+	for b.Loop() {
+		s.ServeHTTP(discardResponse{}, req)
+	}
+}
+
+func BenchmarkUDPFlowOpen(b *testing.B) {
+	mux := &udpMux{flows: make(map[udpPair]*udpFlow)}
+	defer mux.close()
+	pair := udpPair{target: M.ParseSocksaddr("192.0.2.1:53")}
+	b.ReportAllocs()
+	for b.Loop() {
+		flow := mux.enqueue(pair, buf.As(nil))
+		flow.Close()
+	}
+}
+
+func TestConcurrentStreamRequests(t *testing.T) {
+	client, err := NewClient(t.Context(), ClientOptions{
+		Server:   M.ParseSocksaddr("192.0.2.1:443"),
+		Username: "alice", Password: "test", UserAgent: "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "192.0.2.1:443" || r.Header.Get("Proxy-Authorization") != buildAuth("alice", "test") || len(r.Header["User-Agent"]) != 1 || r.UserAgent() != "" {
+			t.Error("unexpected CONNECT settings")
+		}
+		if (r.Host == HealthCheckMagicAddress) != (r.Body == nil) {
+			t.Error("CONNECT body shared with health probe")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	var group sync.WaitGroup
+	for _, host := range []string{"a.test:80", "b.test:443", "[2001:db8::1]:443"} {
+		group.Go(func() {
+			conn, err := client.Dial(t.Context(), host)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			if err := client.HealthCheck(t.Context()); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	if client.count.Load() != 0 {
+		t.Fatal("unreleased stream")
+	}
+}
+
+func TestServiceUserUpdates(t *testing.T) {
+	s := NewService(ServiceOptions{})
+	defer s.Close()
+	users := map[string]string{"alice": "old", "bob": "same"}
+	s.UpdateUsers(users)
+	alice, _ := parseAuth(buildAuth("alice", "old"))
+	bob, _ := parseAuth(buildAuth("bob", "same"))
+	first, second := new(httpConn), new(httpConn)
+	if !s.trackConn(alice, "alice", first) || !s.trackConn(bob, "bob", second) {
+		t.Fatal("credentials not registered")
+	}
+	users["alice"] = "new"
+	s.UpdateUsers(users)
+	if !first.closed.Load() || second.closed.Load() || s.trackConn(alice, "alice", new(httpConn)) {
+		t.Fatal("credential update failed to isolate changed user")
+	}
+	s.Close()
+	s.UpdateUsers(users)
+	if !second.closed.Load() || s.trackConn(bob, "bob", new(httpConn)) {
+		t.Fatal("closed service retained or accepted a stream")
+	}
+}

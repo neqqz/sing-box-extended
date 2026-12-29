@@ -1,0 +1,206 @@
+package trusttunnel
+
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/pipe"
+)
+
+// A single _udp2 stream can contain multiple local sockets talking to the
+// same peer. Keep the original client address and port verbatim for replies.
+// The authenticated transport peer remains the source for routing metadata.
+type udpPair struct {
+	client [18]byte
+	target M.Socksaddr
+}
+
+const (
+	udpFlowTimeout   = 120 * time.Second
+	maxUDPFlows      = 1024
+	maxUDPQueueBytes = 16 << 20
+)
+
+type udpMux struct {
+	stream *httpConn
+	mu     sync.Mutex
+	flows  map[udpPair]*udpFlow
+	queued atomic.Int64
+	timer  *time.Timer
+}
+
+type udpFlow struct {
+	mux        *udpMux
+	pair       udpPair
+	packets    chan *buf.Buffer
+	deadline   pipe.Deadline
+	options    N.ReadWaitOptions
+	lastActive time.Time
+}
+
+func (s *Service) serveUDP(ctx context.Context, stream *httpConn, peer M.Socksaddr) error {
+	mux := &udpMux{stream: stream, flows: make(map[udpPair]*udpFlow)}
+	defer mux.close()
+	var header [requestHeader]byte
+	for {
+		pair, packet, err := readDatagram(stream.body, &header)
+		if err != nil {
+			return err
+		}
+		if flow := mux.enqueue(pair, packet); flow != nil {
+			go func() {
+				if err := s.handler.NewPacketConnection(ctx, flow, M.Metadata{Protocol: "trusttunnel", Source: peer, Destination: pair.target}); err != nil {
+					_ = flow.Close()
+				}
+			}()
+		}
+	}
+}
+
+// Return a flow only on its first packet. Bound both the per-flow backlog
+// and aggregate memory so a slow destination cannot block the other flows.
+func (m *udpMux) enqueue(pair udpPair, payload *buf.Buffer) *udpFlow {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.queued.Load()+int64(payload.Len()) > maxUDPQueueBytes {
+		payload.Release()
+		return nil
+	}
+	f := m.flows[pair]
+	fresh := f == nil
+	if fresh {
+		if len(m.flows) >= maxUDPFlows {
+			payload.Release()
+			return nil
+		}
+		f = &udpFlow{mux: m, pair: pair, packets: make(chan *buf.Buffer, 64), deadline: pipe.MakeDeadline()}
+		m.flows[pair] = f
+		if m.timer == nil {
+			m.timer = time.AfterFunc(udpFlowTimeout, m.expire)
+		} else if len(m.flows) == 1 {
+			m.timer.Reset(udpFlowTimeout)
+		}
+	}
+	if len(f.packets) == cap(f.packets) {
+		payload.Release()
+		return nil
+	}
+	f.lastActive = time.Now()
+	m.queued.Add(int64(payload.Len()))
+	f.packets <- payload
+	if fresh {
+		return f
+	}
+	return nil
+}
+
+func (m *udpMux) close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, f := range m.flows {
+		f.closeLocked()
+	}
+}
+
+// One idle timer per _udp2 stream. Traffic only updates lastActive, so
+// neither direction has to touch the timer on the packet path.
+func (m *udpMux) expire() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	next := udpFlowTimeout
+	for _, f := range m.flows {
+		if remaining := udpFlowTimeout - now.Sub(f.lastActive); remaining <= 0 {
+			f.closeLocked()
+		} else {
+			next = min(next, remaining)
+		}
+	}
+	if len(m.flows) != 0 {
+		m.timer.Reset(next)
+	}
+}
+
+func (f *udpFlow) closeLocked() {
+	if f.mux.flows[f.pair] != f {
+		return
+	}
+	delete(f.mux.flows, f.pair)
+	if len(f.mux.flows) == 0 {
+		f.mux.timer.Stop()
+	}
+	f.deadline.Set(time.Time{})
+	close(f.packets)
+	for p := range f.packets {
+		f.mux.queued.Add(-int64(p.Len()))
+		p.Release()
+	}
+}
+
+func (f *udpFlow) Close() error {
+	f.mux.mu.Lock()
+	defer f.mux.mu.Unlock()
+	f.closeLocked()
+	return nil
+}
+
+func (f *udpFlow) InitializeReadWaiter(options N.ReadWaitOptions) bool {
+	f.options = options
+	return false
+}
+
+func (f *udpFlow) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
+	select {
+	case p, ok := <-f.packets:
+		if !ok {
+			return nil, M.Socksaddr{}, net.ErrClosed
+		}
+		f.mux.queued.Add(-int64(p.Len()))
+		return f.options.Copy(p), f.pair.target, nil
+	case <-f.deadline.Wait():
+		return nil, M.Socksaddr{}, os.ErrDeadlineExceeded
+	}
+}
+
+func (f *udpFlow) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
+	p, addr, err := f.WaitReadPacket()
+	if err != nil {
+		return addr, err
+	}
+	defer p.Release()
+	if b.FreeLen() < p.Len() {
+		return M.Socksaddr{}, io.ErrShortBuffer
+	}
+	_, err = b.Write(p.Bytes())
+	return addr, err
+}
+
+func (f *udpFlow) WritePacket(b *buf.Buffer, source M.Socksaddr) error {
+	f.mux.mu.Lock()
+	if f.mux.flows[f.pair] != f {
+		f.mux.mu.Unlock()
+		b.Release()
+		return net.ErrClosed
+	}
+	f.lastActive = time.Now()
+	f.mux.mu.Unlock()
+	if !source.IsIP() {
+		b.Release()
+		return net.InvalidAddrError("UDP source must be an IP address")
+	}
+	return f.mux.stream.writeDatagram(b, encodeEndpoint(source), f.pair.client, replyHeader)
+}
+
+func (f *udpFlow) LocalAddr() net.Addr               { return f.mux.stream.LocalAddr() }
+func (f *udpFlow) FrontHeadroom() int                { return replyHeader }
+func (f *udpFlow) SetReadDeadline(t time.Time) error { f.deadline.Set(t); return nil }
+func (f *udpFlow) SetWriteDeadline(time.Time) error  { return os.ErrInvalid }
+func (f *udpFlow) SetDeadline(time.Time) error       { return os.ErrInvalid }
