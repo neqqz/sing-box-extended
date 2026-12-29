@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
@@ -139,5 +140,56 @@ func TestServiceUserUpdates(t *testing.T) {
 	s.UpdateUsers(users)
 	if !second.closed.Load() || s.trackConn(bob, "bob", new(httpConn)) {
 		t.Fatal("closed service retained or accepted a stream")
+	}
+}
+
+type writingHandler struct{ closeHandler }
+
+func (writingHandler) NewConnection(_ context.Context, conn net.Conn, _ M.Metadata) error {
+	_, err := conn.Write([]byte("hello"))
+	return err
+}
+
+type stalledResponse struct {
+	discardResponse
+	cancel      context.CancelFunc
+	interrupted chan struct{}
+}
+
+func (w stalledResponse) Write([]byte) (int, error) {
+	w.cancel()
+	<-w.interrupted
+	return 0, net.ErrClosed
+}
+
+func (w stalledResponse) SetWriteDeadline(time.Time) error {
+	close(w.interrupted)
+	return nil
+}
+
+func TestTCPRequestCancellationDuringNewConnection(t *testing.T) {
+	s := NewService(ServiceOptions{Handler: writingHandler{}})
+	defer s.Close()
+	s.UpdateUsers(map[string]string{"user": "test"})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := (&http.Request{
+		Method: http.MethodConnect,
+		Header: http.Header{"Proxy-Authorization": {buildAuth("user", "test")}},
+		Host:   "192.0.2.1:443", RemoteAddr: "192.0.2.2:1234", Body: http.NoBody,
+	}).WithContext(ctx)
+	w := stalledResponse{cancel: cancel, interrupted: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		s.ServeHTTP(w, req)
+		close(done)
+	}()
+	select {
+	case <-done:
+		if ctx.Err() == nil {
+			t.Fatal("handler did not attempt a write")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("request cancellation did not interrupt synchronous write")
 	}
 }

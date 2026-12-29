@@ -97,7 +97,7 @@ type httpConn struct {
 	client     *Client
 	remoteAddr net.Addr
 	localAddr  net.Addr
-	done       chan struct{}
+	done       *sync.WaitGroup
 	closeOnce  sync.Once
 	closed     atomic.Bool
 	mtx        sync.Mutex
@@ -123,7 +123,7 @@ func (h *httpConn) Close() error {
 			h.client.closeStream()
 		}
 		if h.done != nil {
-			close(h.done)
+			h.done.Done()
 		}
 	})
 	return nil

@@ -163,6 +163,39 @@ func TestHealthCheckPauseAndResume(t *testing.T) {
 	})
 }
 
+func (c *MultiplexClient) acquire() (*Client, error) {
+	return c.acquireContext(c.ctx)
+}
+
+func TestPoolResetDuringConnect(t *testing.T) {
+	pool, err := NewMultiplexClient(t.Context(), ClientOptions{HealthCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	client, err := pool.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.release()
+	body, writer := io.Pipe()
+	_ = writer.Close()
+	client.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		pool.Reset()
+		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+	})
+	conn, err := pool.Dial(t.Context(), "example.com:443")
+	if conn != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Dial after reset = %v, %v", conn, err)
+	}
+	if client.count.Load() != 0 || client.healthStreams != 0 {
+		t.Fatal("reset leaked a stream")
+	}
+	if _, err := body.Read(nil); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal("response body still open")
+	}
+}
+
 func TestPoolIdleCleanup(t *testing.T) {
 	ctx := pause.WithDefaultManager(t.Context())
 	manager := service.FromContext[pause.Manager](ctx)
@@ -277,6 +310,11 @@ func TestPoolCreatesTransportOnFirstUse(t *testing.T) {
 		defer pool.Close()
 		if len(pool.clients) != 0 {
 			t.Fatal("unused pool has a transport")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := pool.Dial(ctx, "example.com:443"); !errors.Is(err, context.Canceled) || len(pool.clients) != 0 {
+			t.Fatalf("canceled dial created %d transports, err = %v", len(pool.clients), err)
 		}
 		client, err := pool.acquire()
 		if err != nil {

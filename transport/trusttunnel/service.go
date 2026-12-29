@@ -102,6 +102,11 @@ func (s *Service) untrackConn(conn *httpConn) {
 	s.mu.Unlock()
 }
 
+type serverTCPConn struct {
+	tcpConn
+	closedWG sync.WaitGroup
+}
+
 func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	token, parsed := parseAuth(request.Header.Get("Proxy-Authorization"))
 	s.mu.RLock()
@@ -151,8 +156,12 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		remoteAddr: peer.TCPAddr(),
 		localAddr:  local,
 	}
+	var tcp *serverTCPConn
 	if destination.Fqdn != UDPMagicAddress {
-		conn.done = make(chan struct{})
+		// Register before trackConn publishes the stream to Close and UpdateUsers.
+		tcp = &serverTCPConn{tcpConn: tcpConn{conn}}
+		conn.done = &tcp.closedWG
+		conn.done.Add(1)
 	}
 	if !s.trackConn(token, username, conn) {
 		http.NotFound(writer, request)
@@ -165,6 +174,7 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		flusher.Flush()
 	}
 	ctx := auth.ContextWithUser(request.Context(), username)
+	// NewConnection itself can block on a flow-controlled write.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
@@ -174,10 +184,10 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		}
 		return
 	}
-	if err := s.handler.NewConnection(ctx, &tcpConn{conn}, M.Metadata{
+	if err := s.handler.NewConnection(ctx, &tcp.tcpConn, M.Metadata{
 		Protocol: "trusttunnel", Source: peer, Destination: destination,
 	}); err == nil {
-		<-conn.done
+		conn.done.Wait()
 	}
 }
 

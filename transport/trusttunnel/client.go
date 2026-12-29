@@ -72,6 +72,20 @@ type Client struct {
 	udpPaddingMax int
 }
 
+// HTTP/2 CloseIdleConnections skips sockets with streams still canceling.
+// Tie each socket to the session and unregister it on ordinary transport close.
+type sessionConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *sessionConn) Close() error {
+	if c.stop() {
+		return c.Conn.Close()
+	}
+	return nil
+}
+
 func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 	factory, err := clientFactory(ctx, options)
 	if err != nil {
@@ -164,7 +178,12 @@ func newClient(ctx context.Context, options ClientOptions, congestionControl fun
 		h2Transport := &http2.Transport{IdleConnTimeout: options.IdleTimeout, AllowHTTP: true}
 		if dialer != nil {
 			h2Transport.DialTLSContext = func(ctx context.Context, network, _ string, _ *stdtls.Config) (net.Conn, error) {
-				return dialer.DialContext(ctx, network, client.server)
+				conn, err := dialer.DialContext(ctx, network, client.server)
+				if err != nil {
+					return nil, err
+				}
+				stop := context.AfterFunc(client.ctx, func() { _ = conn.Close() })
+				return &sessionConn{Conn: conn, stop: stop}, nil
 			}
 		}
 		// By default, rely on common/dialer's TCP keepalive (5m/75s, same as VLESS)
@@ -254,6 +273,10 @@ func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (
 		c.release()
 		return nil, err
 	}
+	if err := c.ctx.Err(); err != nil {
+		c.release()
+		return nil, err
+	}
 	// The dial context governs establishment only. A successful tunnel belongs
 	// to the session, even when the caller immediately cancels its dial timeout.
 	requestCtx, cancel := context.WithCancel(c.ctx)
@@ -267,6 +290,9 @@ func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (
 	if ctx.Err() != nil {
 		err = ctx.Err()
 		fatal = false
+	} else if err == nil && requestCtx.Err() != nil {
+		// Reset can cancel the session while CONNECT returns a successful response.
+		err = requestCtx.Err()
 	} else if err == nil && response.StatusCode != http.StatusOK {
 		err = fmt.Errorf("unexpected status code: %d", response.StatusCode)
 		fatal = response.StatusCode == http.StatusProxyAuthRequired
@@ -424,7 +450,7 @@ func NewMultiplexClient(ctx context.Context, options ClientOptions) (*MultiplexC
 }
 
 func (c *MultiplexClient) Dial(ctx context.Context, host string) (net.Conn, error) {
-	t, err := c.acquire()
+	t, err := c.acquireContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -432,7 +458,7 @@ func (c *MultiplexClient) Dial(ctx context.Context, host string) (net.Conn, erro
 }
 
 func (c *MultiplexClient) DialPacket(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-	t, err := c.acquire()
+	t, err := c.acquireContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -440,11 +466,11 @@ func (c *MultiplexClient) DialPacket(ctx context.Context, destination M.Socksadd
 	if err != nil {
 		return nil, err
 	}
-	return &boundPacketConn{conn}, nil
+	return newBoundPacketConn(conn, destination), nil
 }
 
 func (c *MultiplexClient) ListenPacket(ctx context.Context) (net.PacketConn, error) {
-	t, err := c.acquire()
+	t, err := c.acquireContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -496,9 +522,12 @@ func (c *MultiplexClient) closeClients(permanent bool) error {
 	return errors.Join(errs...)
 }
 
-func (c *MultiplexClient) acquire() (*Client, error) {
+func (c *MultiplexClient) acquireContext(ctx context.Context) (*Client, error) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	client, err := c.getClientLocked()
 	if err == nil {
 		// Idle cleanup must not race a pending CONNECT.

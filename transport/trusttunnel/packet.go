@@ -32,20 +32,36 @@ type clientPacketConn struct {
 	paddingMax int
 }
 
-// Connected UDP reads discard the source. Avoid constructing a net.UDPAddr
-// and its IP slice for every datagram.
-type boundPacketConn struct{ *clientPacketConn }
+type boundPacketConn struct {
+	*clientPacketConn
+	destination [18]byte
+	validIP     bool
+}
+
+func newBoundPacketConn(conn *clientPacketConn, dst M.Socksaddr) *boundPacketConn {
+	u := &boundPacketConn{clientPacketConn: conn, validIP: dst.IsIP()}
+	if u.validIP {
+		u.destination = encodeEndpoint(dst)
+	}
+	return u
+}
 
 func (u *boundPacketConn) Read(p []byte) (int, error) {
 	b := buf.With(p)
-	if _, err := u.ReadPacket(b); err != nil {
+	if _, err := u.readPacket(b, false); err != nil {
 		return 0, err
 	}
 	return b.Len(), nil
 }
 
 func (u *boundPacketConn) Write(p []byte) (int, error) {
-	return u.WriteTo(p, u.remoteAddr)
+	if !u.validIP {
+		return 0, E.New("UDP destination must be an IP address")
+	}
+	if err := u.writePacket(buf.As(p), u.destination); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func (u *clientPacketConn) FrontHeadroom() int { return requestHeader + u.paddingMax }
@@ -72,6 +88,10 @@ func payloadSize(header []byte, appLen int) (int, error) {
 }
 
 func (u *clientPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	return u.readPacket(buffer, true)
+}
+
+func (u *clientPacketConn) readPacket(buffer *buf.Buffer, wantSource bool) (M.Socksaddr, error) {
 	u.readMtx.Lock()
 	defer u.readMtx.Unlock()
 	if u.closed.Load() {
@@ -95,7 +115,10 @@ func (u *clientPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 	if err == nil {
 		u.client.recordRead()
 	}
-	return decodeEndpoint(h[4:22]), err
+	if wantSource {
+		return decodeEndpoint(h[4:22]), err
+	}
+	return M.Socksaddr{}, err
 }
 
 func (u *clientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -119,8 +142,12 @@ func (u *clientPacketConn) WritePacket(b *buf.Buffer, dst M.Socksaddr) error {
 		b.Release()
 		return E.New("UDP destination must be an IP address")
 	}
+	return u.writePacket(b, encodeEndpoint(dst))
+}
+
+func (u *clientPacketConn) writePacket(b *buf.Buffer, dst [18]byte) error {
 	pad := min(randomUDPPaddingLength(u.paddingMin, u.paddingMax), MaxUDPPadding)
-	return u.writeDatagram(b, [18]byte{}, encodeEndpoint(dst), requestHeader+pad)
+	return u.writeDatagram(b, [18]byte{}, dst, requestHeader+pad)
 }
 
 // Send a whole datagram in one Write, including when WriteTo supplies no

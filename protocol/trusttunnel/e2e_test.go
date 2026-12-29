@@ -250,9 +250,26 @@ func testLoopback(t *testing.T, useUTLS bool) {
 			if !bytes.Equal(udpBuf[:n], udpPayload) {
 				t.Fatalf("UDP echo = %q, want %q", udpBuf[:n], udpPayload)
 			}
+			// A network change retires the old transport even with both streams open.
+			out.(adapter.InterfaceUpdateListener).InterfaceUpdated(ctx)
 			pconn.Close()
 			conn.Close()
-			out.(adapter.IdleConnectionKeeper).CloseIdleConnections()
+			if !tc.quic {
+				server := inb.(*Inbound)
+				until := time.Now().Add(2 * time.Second)
+				for {
+					server.connsMtx.Lock()
+					remaining := len(server.conns)
+					server.connsMtx.Unlock()
+					if remaining == 0 {
+						break
+					}
+					if time.Now().After(until) {
+						t.Fatal("old HTTP/2 socket survived network change")
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
 
 			// A connected UDP socket must work on a fresh session after cleanup.
 			peer := M.SocksaddrFromNet(udpDest)

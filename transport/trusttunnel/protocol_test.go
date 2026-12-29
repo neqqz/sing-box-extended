@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,12 +137,18 @@ func TestConcurrentCloseWaitsForCancel(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	conn := &httpConn{
 		body: io.NopCloser(bytes.NewReader(nil)),
-		done: make(chan struct{}),
+		done: new(sync.WaitGroup),
 		cancelFn: func() {
 			close(entered)
 			<-release
 		},
 	}
+	conn.done.Add(1)
+	done := make(chan struct{})
+	go func() {
+		conn.done.Wait()
+		close(done)
+	}()
 	go conn.Close()
 	<-entered
 	started := make(chan struct{})
@@ -151,13 +158,13 @@ func TestConcurrentCloseWaitsForCancel(t *testing.T) {
 	}()
 	<-started
 	select {
-	case <-conn.done:
+	case <-done:
 		t.Error("HTTP handler can return before cancellation finishes")
 	case <-time.After(25 * time.Millisecond):
 	}
 	close(release)
 	select {
-	case <-conn.done:
+	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("handler did not finish")
 	}
@@ -214,12 +221,53 @@ func BenchmarkUDPBoundRead(b *testing.B) {
 		b.Fatal(err)
 	}
 	r := bytes.NewReader(wire.Bytes())
-	conn := &boundPacketConn{&clientPacketConn{httpConn: &httpConn{body: io.NopCloser(r), remoteAddr: addr}}}
+	conn := newBoundPacketConn(&clientPacketConn{httpConn: &httpConn{body: io.NopCloser(r), remoteAddr: addr}}, addr)
 	b.ReportAllocs()
 	for b.Loop() {
 		r.Reset(wire.Bytes())
 		if n, err := conn.Read(packet); err != nil || n != len(packet) {
 			b.Fatal(n, err)
 		}
+	}
+}
+
+func BenchmarkUDPBoundWrite(b *testing.B) {
+	addr := M.ParseSocksaddr("192.0.2.1:53")
+	conn := newBoundPacketConn(&clientPacketConn{httpConn: &httpConn{writer: io.Discard, remoteAddr: addr}}, addr)
+	packet := make([]byte, 1200)
+	b.ReportAllocs()
+	for b.Loop() {
+		if n, err := conn.Write(packet); err != nil || n != len(packet) {
+			b.Fatal(n, err)
+		}
+	}
+}
+
+func TestBoundUDPWrite(t *testing.T) {
+	var wire bytes.Buffer
+	dst := M.ParseSocksaddr("[2001:db8::1]:53")
+	other := M.ParseSocksaddr("192.0.2.1:123")
+	conn := &clientPacketConn{httpConn: &httpConn{writer: &wire, remoteAddr: dst}, paddingMin: 8, paddingMax: 8}
+	bound := newBoundPacketConn(conn, dst)
+	payload := []byte("hello")
+	if _, err := bound.WriteTo(payload, other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bound.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []M.Socksaddr{other, dst} {
+		pair, packet, err := readDatagram(&wire, new([requestHeader]byte))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer packet.Release()
+		if pair.target != want || !bytes.Equal(packet.Bytes(), payload) {
+			t.Fatalf("got %q for %v, want %q for %v", packet.Bytes(), pair.target, payload, want)
+		}
+	}
+	invalid := newBoundPacketConn(conn, M.ParseSocksaddr("example.org:53"))
+	if _, err := invalid.Write(payload); err == nil || wire.Len() != 0 {
+		t.Fatal("expected rejection of non-IP destination without a write")
 	}
 }
