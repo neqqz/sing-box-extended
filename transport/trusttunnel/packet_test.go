@@ -2,6 +2,8 @@ package trusttunnel
 
 import (
 	"bytes"
+	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"testing"
@@ -103,5 +105,76 @@ func TestUDPFamilyRequiresConfirmation(t *testing.T) {
 		if c.count.Load() != 0 || c.headers.Get(udpFamilyHeader) != "" {
 			t.Fatal("leaked UDP stream or header")
 		}
+	}
+}
+
+func TestUDPWriteToRejectsInvalidAddress(t *testing.T) {
+	var wire bytes.Buffer
+	c := &clientPacketConn{httpConn: &httpConn{writer: &wire, udpIPv6: true}}
+	for _, dst := range []*net.UDPAddr{
+		{IP: net.ParseIP("fe80::1"), Zone: "eth0", Port: 53},
+		{IP: net.IPv4(192, 0, 2, 1), Port: -1},
+		{IP: net.IPv4(192, 0, 2, 1), Port: 0},
+		{IP: net.IPv4(192, 0, 2, 1), Port: 65536},
+		{IP: net.IPv4(192, 0, 2, 1), Port: 65537},
+	} {
+		if n, err := c.WriteTo([]byte("test"), dst); err == nil || n != 0 || wire.Len() != 0 {
+			t.Fatalf("invalid destination %v: n=%d err=%v", dst, n, err)
+		}
+	}
+	for _, port := range []int{1, 65535} {
+		addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: port}
+		dst, err := UDPDestination(addr)
+		if err != nil || dst.Port != uint16(port) || !dst.Addr.Is4() {
+			t.Fatalf("%v: got %v, %v", addr, dst, err)
+		}
+	}
+}
+
+func TestBoundUDPFiltersReplies(t *testing.T) {
+	for _, tc := range []struct {
+		peer, other string
+		extended    bool
+	}{
+		{"[::1]:53", "0.0.0.1:53", true},
+		{"0.0.0.1:53", "[::1]:53", true},
+		{"[::ffff:192.0.2.1]:53", "192.0.2.2:53", false},
+	} {
+		t.Run(tc.peer, func(t *testing.T) {
+			peer := M.ParseSocksaddr(tc.peer)
+			other := M.ParseSocksaddr(tc.other)
+			wrongPort := peer
+			wrongPort.Port++
+			var wire bytes.Buffer
+			stream := &httpConn{writer: &wire, body: io.NopCloser(&wire), remoteAddr: peer, udpIPv6: tc.extended}
+			send := func(src M.Socksaddr, data string) {
+				t.Helper()
+				if err := stream.writeDatagram(buf.As([]byte(data)), encodeEndpoint(src), [18]byte{}, replyHeader, needsIPv6Flag(src)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := &clientPacketConn{httpConn: stream}
+			send(other, "any")
+			b := make([]byte, 3)
+			if _, src, err := c.ReadFrom(b); err != nil || src.String() != other.String() {
+				t.Fatalf("unbound source %v: %v", src, err)
+			}
+			bound := newBoundPacketConn(c, peer)
+			for range 3 {
+				send(other, "too large")
+				send(wrongPort, "bad")
+				send(peer, "yes")
+			}
+			if n, err := bound.Read(b); err != nil || string(b[:n]) != "yes" {
+				t.Fatalf("Read %q: %v", b[:n], err)
+			}
+			if n, src, err := bound.ReadFrom(b); err != nil || src.String() != peer.Unwrap().String() || string(b[:n]) != "yes" {
+				t.Fatalf("ReadFrom %v: %v", src, err)
+			}
+			packet := buf.With(b)
+			if src, err := bound.ReadPacket(packet); err != nil || src != peer.Unwrap() || string(packet.Bytes()) != "yes" || wire.Len() != 0 {
+				t.Fatalf("ReadPacket %v: %v", src, err)
+			}
+		})
 	}
 }

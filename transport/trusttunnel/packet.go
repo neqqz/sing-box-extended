@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 
 	"github.com/sagernet/sing/common/buf"
@@ -32,6 +33,7 @@ var (
 
 type clientPacketConn struct {
 	*httpConn
+	peer       netip.AddrPort // Set before publishing a connected UDP socket.
 	readMtx    sync.Mutex
 	header     [replyHeader]byte
 	paddingMin int
@@ -48,6 +50,7 @@ type boundPacketConn struct {
 func newBoundPacketConn(conn *clientPacketConn, dst M.Socksaddr) *boundPacketConn {
 	u := &boundPacketConn{clientPacketConn: conn, destinationErr: conn.validateEndpoint(dst)}
 	if u.destinationErr == nil {
+		conn.peer = netip.AddrPortFrom(dst.Addr.Unmap(), dst.Port)
 		u.destination = encodeEndpoint(dst)
 		u.ipv6 = needsIPv6Flag(dst)
 	}
@@ -56,7 +59,7 @@ func newBoundPacketConn(conn *clientPacketConn, dst M.Socksaddr) *boundPacketCon
 
 func (u *boundPacketConn) Read(p []byte) (int, error) {
 	b := buf.With(p)
-	if _, err := u.readPacket(b, false); err != nil {
+	if _, err := u.ReadPacket(b); err != nil {
 		return 0, err
 	}
 	return b.Len(), nil
@@ -146,37 +149,38 @@ func payloadSize(header []byte, appLen int, negotiated bool) (int, error) {
 }
 
 func (u *clientPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
-	return u.readPacket(buffer, true)
-}
-
-func (u *clientPacketConn) readPacket(buffer *buf.Buffer, wantSource bool) (M.Socksaddr, error) {
 	u.readMtx.Lock()
 	defer u.readMtx.Unlock()
-	if u.closed.Load() {
-		return M.Socksaddr{}, net.ErrClosed
-	}
 	h := u.header[:]
-	if _, err := io.ReadFull(u.body, h); err != nil {
-		return M.Socksaddr{}, err
-	}
-	size, err := payloadSize(h, 0, u.udpIPv6)
-	if err != nil {
-		return M.Socksaddr{}, err
-	}
-	if buffer.FreeLen() < size {
-		if err := rw.SkipN(u.body, size); err != nil {
+	for {
+		if u.closed.Load() {
+			return M.Socksaddr{}, net.ErrClosed
+		}
+		if _, err := io.ReadFull(u.body, h); err != nil {
 			return M.Socksaddr{}, err
 		}
-		return M.Socksaddr{}, io.ErrShortBuffer
+		size, err := payloadSize(h, 0, u.udpIPv6)
+		if err != nil {
+			return M.Socksaddr{}, err
+		}
+		// Compare decoded addresses so ::1 and 0.0.0.1 remain distinct.
+		source := packetEndpoint(h, 4)
+		foreign := u.peer.IsValid() && source.AddrPort() != u.peer
+		if foreign || buffer.FreeLen() < size {
+			if err := rw.SkipN(u.body, size); err != nil {
+				return M.Socksaddr{}, err
+			}
+			if foreign {
+				continue
+			}
+			return M.Socksaddr{}, io.ErrShortBuffer
+		}
+		_, err = buffer.ReadFullFrom(u.body, size)
+		if err == nil {
+			u.client.recordRead()
+		}
+		return source, err
 	}
-	_, err = buffer.ReadFullFrom(u.body, size)
-	if err == nil {
-		u.client.recordRead()
-	}
-	if wantSource {
-		return packetEndpoint(h, 4), err
-	}
-	return M.Socksaddr{}, err
 }
 
 func (u *clientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -188,8 +192,43 @@ func (u *clientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	return b.Len(), addr.UDPAddr(), nil
 }
 
+// UDPDestination validates the port before narrowing to uint16. A local
+// interface zone cannot be carried across the tunnel.
+func UDPDestination(addr net.Addr) (M.Socksaddr, error) {
+	var dst M.Socksaddr
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		if a == nil || a.Port < 1 || a.Port > math.MaxUint16 || a.Zone != "" {
+			return dst, net.InvalidAddrError("invalid or scoped UDP destination")
+		}
+		dst = M.SocksaddrFromNetIP(a.AddrPort()).Unwrap()
+	case M.Socksaddr:
+		dst = a
+	case nil:
+		return dst, net.InvalidAddrError("missing UDP destination")
+	default:
+		host, port, err := net.SplitHostPort(a.String())
+		if err != nil {
+			return dst, err
+		}
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return dst, err
+		}
+		dst = M.ParseSocksaddrHostPort(host, uint16(n))
+	}
+	if !dst.IsValid() || dst.Port == 0 || dst.Addr.Zone() != "" {
+		return M.Socksaddr{}, net.InvalidAddrError("invalid or scoped UDP destination")
+	}
+	return dst, nil
+}
+
 func (u *clientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if err := u.WritePacket(buf.As(p), M.SocksaddrFromNet(addr)); err != nil {
+	dst, err := UDPDestination(addr)
+	if err != nil {
+		return 0, err
+	}
+	if err := u.WritePacket(buf.As(p), dst); err != nil {
 		return 0, err
 	}
 	return len(p), nil

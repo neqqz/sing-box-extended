@@ -230,7 +230,11 @@ func (c *resolvingPacketConn) WritePacket(buffer *buf.Buffer, destination M.Sock
 }
 
 func (c *resolvingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if err := c.WritePacket(buf.As(p), M.SocksaddrFromNet(addr)); err != nil {
+	dst, err := trusttunnel.UDPDestination(addr)
+	if err != nil {
+		return 0, err
+	}
+	if err := c.WritePacket(buf.As(p), dst); err != nil {
 		return 0, err
 	}
 	return len(p), nil
