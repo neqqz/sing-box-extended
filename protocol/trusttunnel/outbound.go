@@ -14,7 +14,6 @@ import (
 	"github.com/sagernet/sing-box/transport/trusttunnel"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -173,11 +172,18 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-	conn, err := h.client.ListenPacket(ctx)
+	conn, streamCtx, err := h.client.ListenPacketWithContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &resolvingPacketConn{NetPacketConn: bufio.NewPacketConn(conn), outbound: h, ctx: ctx}, nil
+	// Keep DNS routing metadata while the stream owns cancellation.
+	if metadata := adapter.ContextFrom(ctx); metadata != nil {
+		streamCtx = adapter.WithContext(streamCtx, metadata)
+	}
+	if tag, ok := adapter.DNSTransportTagFromContext(ctx); ok {
+		streamCtx = adapter.ContextWithDNSTransportTag(streamCtx, tag)
+	}
+	return &resolvingPacketConn{NetPacketConn: conn, outbound: h, ctx: streamCtx}, nil
 }
 
 func (h *Outbound) SetKeepIdleConnections(keep bool) {
@@ -225,14 +231,17 @@ func (c *resolvingPacketConn) WritePacket(buffer *buf.Buffer, destination M.Sock
 	// Share only concurrent lookups on this socket. The DNS router owns TTLs
 	// and routing policy. Each writer keeps its own destination port.
 	result, err, _ := c.lookups.Do(destination.Fqdn, func() (any, error) {
-		ctx := c.ctx
-		if ctx == nil || ctx.Err() != nil {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(context.Background(), C.TCPTimeout)
-			defer cancel()
+		if c.ctx.Err() != nil {
+			return nil, net.ErrClosed
 		}
+		ctx, cancel := context.WithTimeout(c.ctx, C.TCPTimeout)
+		defer cancel()
 		return c.outbound.resolveDestination(ctx, destination)
 	})
+	if c.ctx.Err() != nil {
+		buffer.Release()
+		return net.ErrClosed
+	}
 	if err != nil {
 		buffer.Release()
 		return err

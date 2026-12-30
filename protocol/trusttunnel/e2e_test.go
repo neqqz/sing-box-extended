@@ -10,10 +10,12 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -306,6 +308,61 @@ func testLoopback(t *testing.T, useUTLS bool) {
 					t.Fatalf("connected UDP echo = %q, %v", udpBuf[:n], err)
 				}
 			}
+			for _, reset := range []bool{false, true} {
+				testUDPResolverShutdown(t, out.(*Outbound), reset)
+			}
 		})
+	}
+}
+
+type cancelDNSRouter struct {
+	adapter.DNSRouter
+	calls   atomic.Int32
+	started chan struct{}
+}
+
+func (r *cancelDNSRouter) Lookup(ctx context.Context, _ string, _ adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	if r.calls.Add(1) != 1 {
+		return nil, errors.New("lookup after shutdown")
+	}
+	close(r.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func testUDPResolverShutdown(t *testing.T, out *Outbound, reset bool) {
+	t.Helper()
+	r := &cancelDNSRouter{started: make(chan struct{})}
+	out.dnsRouter = r
+	dst := M.ParseSocksaddr("example.org:53")
+	dial, cancel := context.WithCancel(t.Context())
+	pc, err := out.ListenPacket(dial, dst)
+	cancel() // Dial cancellation must not end the established stream.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	done := make(chan error, 1)
+	go func() { _, err := pc.WriteTo([]byte("dns"), dst); done <- err }()
+	select {
+	case <-r.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lookup did not start")
+	}
+	if reset {
+		out.InterfaceUpdated(t.Context())
+	} else {
+		pc.Close()
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("reset=%v: pending write: %v", reset, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("reset=%v: DNS lookup survived stream shutdown", reset)
+	}
+	if n, err := pc.WriteTo(nil, dst); n != 0 || !errors.Is(err, net.ErrClosed) || r.calls.Load() != 1 {
+		t.Fatalf("reset=%v: closed write: n=%d err=%v lookups=%d", reset, n, err, r.calls.Load())
 	}
 }

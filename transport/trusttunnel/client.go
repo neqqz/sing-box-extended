@@ -279,14 +279,14 @@ func (c *Client) contextErr(ctx context.Context) error {
 	return c.ctx.Err()
 }
 
-func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (*httpConn, error) {
+func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (*httpConn, context.Context, error) {
 	// Pooled clients reserve the stream under the pool lock.
 	if c.pool == nil {
 		c.count.Add(1)
 	}
 	if err := c.contextErr(ctx); err != nil {
 		c.release()
-		return nil, err
+		return nil, nil, err
 	}
 	// The dial context governs establishment only. A successful tunnel belongs
 	// to the session, even when the caller immediately cancels its dial timeout.
@@ -331,7 +331,7 @@ func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (
 		if fatal {
 			_ = c.Close()
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	// The HTTP/3 upload may be blocked reading the pipe when the session
 	// ends. Canceling the request alone cannot interrupt that read.
@@ -348,7 +348,7 @@ func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (
 		c.recordRead()
 		c.updateHealthChecks(1)
 	}
-	return conn, nil
+	return conn, requestCtx, nil
 }
 
 func (c *Client) closeStream() {
@@ -396,7 +396,7 @@ func (c *Client) newConnectRequest(ctx context.Context, host string) *http.Reque
 }
 
 func (c *Client) Dial(ctx context.Context, host string) (net.Conn, error) {
-	conn, err := c.openStream(ctx, host, M.ParseSocksaddr(host).TCPAddr())
+	conn, _, err := c.openStream(ctx, host, M.ParseSocksaddr(host).TCPAddr())
 	if err != nil {
 		return nil, err
 	}
@@ -404,19 +404,19 @@ func (c *Client) Dial(ctx context.Context, host string) (net.Conn, error) {
 }
 
 func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
-	conn, err := c.openPacket(ctx, c.server.UDPAddr())
+	conn, _, err := c.openPacket(ctx, c.server.UDPAddr())
 	if err != nil {
 		return nil, err
 	}
 	return conn, nil
 }
 
-func (c *Client) openPacket(ctx context.Context, remote net.Addr) (*clientPacketConn, error) {
-	conn, err := c.openStream(ctx, UDPMagicAddress, remote)
+func (c *Client) openPacket(ctx context.Context, remote net.Addr) (*clientPacketConn, context.Context, error) {
+	conn, streamCtx, err := c.openStream(ctx, UDPMagicAddress, remote)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &clientPacketConn{httpConn: conn, paddingMin: c.udpPaddingMin, paddingMax: c.udpPaddingMax}, nil
+	return &clientPacketConn{httpConn: conn, paddingMin: c.udpPaddingMin, paddingMax: c.udpPaddingMax}, streamCtx, nil
 }
 
 func (c *Client) Close() error {
@@ -533,7 +533,7 @@ func (c *MultiplexClient) DialPacket(ctx context.Context, destination M.Socksadd
 	if err != nil {
 		return nil, err
 	}
-	conn, err := t.openPacket(ctx, destination)
+	conn, _, err := t.openPacket(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
@@ -546,11 +546,22 @@ func (c *MultiplexClient) DialPacket(ctx context.Context, destination M.Socksadd
 }
 
 func (c *MultiplexClient) ListenPacket(ctx context.Context) (net.PacketConn, error) {
+	conn, _, err := c.ListenPacketWithContext(ctx)
+	return conn, err
+}
+
+// ListenPacketWithContext returns the stream lifetime for work such as DNS.
+// Closing the socket or resetting the session cancels the returned context.
+func (c *MultiplexClient) ListenPacketWithContext(ctx context.Context) (N.NetPacketConn, context.Context, error) {
 	t, err := c.acquireContext(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return t.ListenPacket(ctx)
+	conn, streamCtx, err := t.openPacket(ctx, t.server.UDPAddr())
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, streamCtx, nil
 }
 
 func (c *MultiplexClient) SetKeepIdleConnections(keep bool) {
