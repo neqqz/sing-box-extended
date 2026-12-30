@@ -224,7 +224,7 @@ func (failedFlushResponse) FlushError() error { return io.ErrClosedPipe }
 
 func TestStreamFlushError(t *testing.T) {
 	w := failedFlushResponse{}
-	conn := httpConn{writer: w, flusher: w}
+	conn := httpConn{writer: w}
 	if n, err := conn.writeFlush([]byte("hello")); n != 5 || err != io.ErrClosedPipe {
 		t.Fatalf("write returned (%d, %v)", n, err)
 	}

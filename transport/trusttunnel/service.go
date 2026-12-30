@@ -102,6 +102,7 @@ func (s *Service) untrackConn(conn *httpConn) {
 }
 
 type serverTCPConn struct {
+	stream httpConn
 	tcpConn
 	closedWG sync.WaitGroup
 }
@@ -146,21 +147,22 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 
 	peer := M.ParseSocksaddr(request.RemoteAddr)
 	local, _ := request.Context().Value(http.LocalAddrContextKey).(net.Addr)
-	flusher, _ := writer.(http.Flusher)
-	conn := &httpConn{
-		writer:     writer,
-		flusher:    flusher,
-		body:       request.Body,
-		remoteAddr: peer.TCPAddr(),
-		localAddr:  local,
-	}
+	var conn *httpConn
 	var tcp *serverTCPConn
-	if destination.Fqdn != UDPMagicAddress {
-		// Register before trackConn publishes the stream to Close and UpdateUsers.
-		tcp = &serverTCPConn{tcpConn: tcpConn{conn}}
+	if destination.Fqdn == UDPMagicAddress {
+		conn = new(httpConn)
+	} else {
+		// Keep the stream, TCP adapter and close notification in one allocation.
+		tcp = new(serverTCPConn)
+		conn = &tcp.stream
+		tcp.httpConn = conn
 		conn.done = &tcp.closedWG
 		conn.done.Add(1)
 	}
+	conn.writer = writer
+	conn.body = request.Body
+	conn.remoteAddr = peer.TCPAddr()
+	conn.localAddr = local
 	if !s.trackConn(token, username, conn) {
 		http.NotFound(writer, request)
 		return
@@ -175,7 +177,7 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	if destination.Fqdn == UDPMagicAddress {
+	if tcp == nil {
 		if err := s.serveUDP(ctx, conn, peer); err != nil && !isBenignStreamClose(err) && s.logger != nil {
 			s.logger.ErrorContext(ctx, E.Cause(err, "read UDP stream from ", request.RemoteAddr))
 		}

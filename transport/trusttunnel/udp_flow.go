@@ -32,6 +32,7 @@ const (
 
 type udpMux struct {
 	stream *httpConn
+	header [requestHeader]byte
 	mu     sync.Mutex
 	flows  map[udpPair]*udpFlow
 	queued atomic.Int64
@@ -52,15 +53,14 @@ type udpFlow struct {
 func (s *Service) serveUDP(ctx context.Context, stream *httpConn, peer M.Socksaddr) error {
 	mux := &udpMux{stream: stream, flows: make(map[udpPair]*udpFlow)}
 	defer mux.close()
-	var header [requestHeader]byte
 	for {
-		pair, packet, err := readDatagram(stream.body, &header)
+		pair, packet, err := readDatagram(stream.body, &mux.header)
 		if err != nil {
 			return err
 		}
 		if flow := mux.enqueue(pair, packet); flow != nil {
 			go func() {
-				if err := s.handler.NewPacketConnection(ctx, flow, M.Metadata{Protocol: "trusttunnel", Source: peer, Destination: pair.target}); err != nil {
+				if err := s.handler.NewPacketConnection(ctx, flow, M.Metadata{Protocol: "trusttunnel", Source: peer, Destination: flow.pair.target}); err != nil {
 					_ = flow.Close()
 				}
 			}()

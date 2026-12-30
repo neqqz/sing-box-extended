@@ -228,38 +228,45 @@ func (c *Client) updateHealthChecks(delta int) {
 	}
 	if c.stopChecks == nil {
 		ctx, cancel := context.WithCancel(c.ctx)
-		c.stopChecks = cancel
-		go c.loopHealthCheck(ctx)
+		// Short sessions usually end before the first probe is due.
+		interval := nextHealthCheckInterval()
+		start := time.AfterFunc(interval, func() { c.loopHealthCheck(ctx, interval) })
+		c.stopChecks = func() {
+			start.Stop()
+			cancel()
+		}
 	}
 }
 
-func (c *Client) loopHealthCheck(ctx context.Context) {
-	interval := nextHealthCheckInterval()
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
-	for {
+func (c *Client) loopHealthCheck(ctx context.Context, interval time.Duration) {
+	var timer *time.Timer
+	for ctx.Err() == nil {
+		delay := interval - time.Since(time.Unix(0, c.lastRead.Load()))
+		if delay <= 0 {
+			probeCtx, cancel := context.WithTimeout(ctx, DefaultHealthCheckTimeout)
+			err := c.probe(probeCtx)
+			cancel()
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				_ = c.Close()
+				return
+			}
+			interval = nextHealthCheckInterval()
+			delay = interval
+		}
+		if timer == nil {
+			timer = time.NewTimer(delay)
+			defer timer.Stop()
+		} else {
+			timer.Reset(delay)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
 		}
-		idle := time.Since(time.Unix(0, c.lastRead.Load()))
-		if idle < interval {
-			timer.Reset(interval - idle)
-			continue
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, DefaultHealthCheckTimeout)
-		err := c.probe(probeCtx)
-		cancel()
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			_ = c.Close()
-			return
-		}
-		interval = nextHealthCheckInterval()
-		timer.Reset(interval)
 	}
 }
 
@@ -282,12 +289,17 @@ func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (
 	// The dial context governs establishment only. A successful tunnel belongs
 	// to the session, even when the caller immediately cancels its dial timeout.
 	requestCtx, cancel := context.WithCancel(c.ctx)
-	stop := context.AfterFunc(ctx, cancel)
+	var stop func() bool
+	if ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, cancel)
+	}
 	reader, writer := io.Pipe()
 	request := c.newConnectRequest(requestCtx, host)
 	request.Body = reader
 	response, err := c.roundTripper.RoundTrip(request)
-	stop()
+	if stop != nil {
+		stop()
+	}
 	fatal := err != nil && isFatalTransportError(err)
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -399,6 +411,9 @@ func (c *Client) openPacket(ctx context.Context, remote net.Addr) (*clientPacket
 
 func (c *Client) Close() error {
 	c.cancel()
+	if c.healthCheck {
+		c.updateHealthChecks(0)
+	}
 	if t, ok := c.roundTripper.(*http2.Transport); ok {
 		t.CloseIdleConnections()
 	}

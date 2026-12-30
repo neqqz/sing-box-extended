@@ -91,7 +91,6 @@ func fillRandomASCII(dst []byte) {
 // are immutable thereafter. Reads must never wait for a flow-controlled write.
 type httpConn struct {
 	writer     io.Writer
-	flusher    http.Flusher
 	body       io.ReadCloser
 	cancelFn   func()
 	client     *Client
@@ -147,18 +146,18 @@ func (h *httpConn) writeFlush(p []byte) (int, error) {
 	if err == nil && n != len(p) {
 		err = io.ErrShortWrite
 	}
-	if err == nil {
+	if err == nil && h.client == nil {
 		err = h.flush()
 	}
 	return n, err
 }
 
 func (h *httpConn) flush() error {
-	if w, ok := h.writer.(interface{ FlushError() error }); ok {
+	switch w := h.writer.(type) {
+	case interface{ FlushError() error }:
 		return w.FlushError()
-	}
-	if h.flusher != nil {
-		h.flusher.Flush()
+	case http.Flusher:
+		w.Flush()
 	}
 	return nil
 }
