@@ -62,6 +62,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.QUIC && (options.TLS.KernelTx || options.TLS.KernelRx) {
 		return nil, E.New("kernel_tx/kernel_rx are not supported on QUIC")
 	}
+	if err := checkCWND(logger, options.CWND); err != nil {
+		return nil, err
+	}
 	if err := validateUDPPadding(options.UDPPadding); err != nil {
 		return nil, err
 	}
@@ -118,13 +121,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}, nil
 }
 
-// resolveDestination резолвит destination.Fqdn в IP через роутер, если Addr ещё не выставлен.
+// Select the first DNS result that the UDP wire format can represent.
 func (h *Outbound) resolveDestination(ctx context.Context, destination M.Socksaddr) (M.Socksaddr, error) {
-	if destination.IsIP() {
-		return destination, nil
-	}
-	if !destination.IsDomain() {
-		return destination, nil
+	if destination.IsIP() || !destination.IsDomain() {
+		return destination, trusttunnel.ValidateUDPEndpoint(destination)
 	}
 	if h.dnsRouter == nil {
 		return M.Socksaddr{}, E.New("dns router not available to resolve ", destination.Fqdn)
@@ -136,7 +136,13 @@ func (h *Outbound) resolveDestination(ctx context.Context, destination M.Socksad
 	if len(addresses) == 0 {
 		return M.Socksaddr{}, E.New("no address resolved for ", destination.Fqdn)
 	}
-	return M.Socksaddr{Addr: addresses[0], Port: destination.Port}, nil
+	for _, address := range addresses {
+		resolved := M.Socksaddr{Addr: address, Port: destination.Port}
+		if err = trusttunnel.ValidateUDPEndpoint(resolved); err == nil {
+			return resolved, nil
+		}
+	}
+	return M.Socksaddr{}, E.Cause(err, "resolve ", destination.Fqdn)
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

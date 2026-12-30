@@ -235,3 +235,34 @@ func TestUDPExpiredReadDeadline(t *testing.T) {
 		t.Fatalf("deadline after close: %v", err)
 	}
 }
+
+func TestUDPQueueRetainedBytes(t *testing.T) {
+	m := &udpMux{flows: make(map[udpPair]*udpFlow)}
+	defer m.close()
+	packet := buf.NewSize(1025)
+	retained := int64(cap(packet.Bytes()))
+	packet.Extend(1025)
+	packet.Advance(16)
+	base := maxUDPQueueBytes - retained
+	m.queued.Store(base)
+	f := m.enqueue(udpPair{}, packet)
+	if f == nil || m.queued.Load() != maxUDPQueueBytes {
+		t.Fatal("queue must charge the entire allocation including padding")
+	}
+	if m.enqueue(udpPair{client: [18]byte{1}}, buf.NewSize(1)) != nil {
+		t.Fatal("accepted packet over byte limit")
+	}
+	p, _, err := f.WaitReadPacket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Release()
+	if m.queued.Load() != base {
+		t.Fatal("read did not restore byte budget")
+	}
+	m.enqueue(udpPair{}, buf.NewSize(1025))
+	m.close()
+	if m.queued.Load() != base {
+		t.Fatal("closing did not restore byte budget")
+	}
+}

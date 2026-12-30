@@ -359,3 +359,44 @@ func TestPoolCreatesTransportOnFirstUse(t *testing.T) {
 		t.Fatal("invalid QUIC configuration accepted at startup")
 	}
 }
+
+func TestPoolPauseAfterIdleSweep(t *testing.T) {
+	for _, checks := range []bool{false, true} {
+		ctx := pause.WithDefaultManager(t.Context())
+		manager := service.FromContext[pause.Manager](ctx)
+		pool, err := NewMultiplexClient(ctx, ClientOptions{HealthCheck: checks})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		c, err := pool.acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.CloseIdleConnections()
+		c.release()
+		manager.DevicePause()
+		if len(pool.clients) != 0 || c.ctx.Err() == nil {
+			t.Fatal("session survived device pause")
+		}
+		manager.DeviceWake()
+	}
+}
+
+func TestMinStreamsWithoutMaxConnections(t *testing.T) {
+	pool, err := NewMultiplexClient(t.Context(), ClientOptions{MinStreams: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	for i := 0; i < 6; i++ {
+		c, err := pool.acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.release()
+	}
+	if len(pool.clients) != 3 {
+		t.Fatalf("six streams on %d sessions", len(pool.clients))
+	}
+}

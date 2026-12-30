@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"time"
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
@@ -152,7 +151,6 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		writer:     writer,
 		flusher:    flusher,
 		body:       request.Body,
-		cancelFn:   func() { _ = http.NewResponseController(writer).SetWriteDeadline(time.Now()) },
 		remoteAddr: peer.TCPAddr(),
 		localAddr:  local,
 	}
@@ -173,8 +171,7 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	// Both the CONNECT flush and NewConnection can block on writes.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	conn.accept(writer)
-	if conn.closed.Load() || ctx.Err() != nil {
+	if err := conn.accept(writer); err != nil || conn.closed.Load() || ctx.Err() != nil {
 		return
 	}
 
@@ -192,16 +189,14 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 }
 
 // Serialize the initial response with Close, just like subsequent writes.
-func (h *httpConn) accept(writer http.ResponseWriter) {
+func (h *httpConn) accept(writer http.ResponseWriter) error {
 	h.mtx.Lock()
 	defer h.mtx.Unlock()
 	if h.closed.Load() {
-		return
+		return net.ErrClosed
 	}
 	writer.WriteHeader(http.StatusOK)
-	if h.flusher != nil {
-		h.flusher.Flush()
-	}
+	return h.flush()
 }
 
 // badRequest logs at debug level: every scanner that reaches the HTTP layer

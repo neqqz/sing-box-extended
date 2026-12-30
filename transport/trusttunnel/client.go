@@ -27,7 +27,6 @@ import (
 
 	"github.com/sagernet/quic-go"
 	quiccongestion "github.com/sagernet/quic-go/congestion"
-	"github.com/sagernet/quic-go/http3"
 	qtls "github.com/sagernet/sing-quic"
 	"golang.org/x/net/http2"
 )
@@ -91,7 +90,12 @@ func NewClient(ctx context.Context, options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return factory(), nil
+	client := factory()
+	if client.healthCheck && client.pause != nil {
+		handle := client.pause.RegisterCallback(func(int) { client.updateHealthChecks(0) })
+		context.AfterFunc(client.ctx, func() { client.pause.UnregisterCallback(handle) })
+	}
+	return client, nil
 }
 
 // Validate and prepare shared configuration even if the pool is never used.
@@ -140,24 +144,23 @@ func newClient(ctx context.Context, options ClientOptions, congestionControl fun
 			idleTimeout = DefaultSessionTimeout * 2
 		}
 		quicConfig := &quic.Config{
+			MaxIncomingStreams:      -1, // HTTP/3 forbids server-initiated bidirectional streams.
+			Versions:                []quic.Version{quic.SupportedVersions()[0]},
 			MaxIdleTimeout:          idleTimeout,
 			KeepAlivePeriod:         options.KeepAlivePeriod,
 			DisablePathMTUDiscovery: options.DisablePathMTUDiscovery,
 		}
-		// The transport shares one connection per server and handles concurrent
-		// dials, canceled requests and idle reconnects.
-		client.roundTripper = &http3.Transport{
-			QUICConfig: quicConfig,
-			Dial: func(dialCtx context.Context, _ string, _ *stdtls.Config, cfg *quic.Config) (*quic.Conn, error) {
-				udpConn, err := options.Dialer.DialContext(dialCtx, N.NetworkUDP, client.server)
+		client.roundTripper = &h3Transport{
+			dial: func() (*quic.Conn, error) {
+				udpConn, err := options.Dialer.DialContext(ctx, N.NetworkUDP, client.server)
 				if err != nil {
 					return nil, err
 				}
 				var conn *quic.Conn
 				if qd, ok := options.TLSConfig.(tls.QUICDialer); ok {
-					conn, err = qd.DialEarly(dialCtx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), cfg)
+					conn, err = qd.DialEarly(ctx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), quicConfig.Clone())
 				} else {
-					conn, err = qtls.DialEarly(dialCtx, udpConn, options.TLSConfig, cfg, nil)
+					conn, err = qtls.DialEarly(ctx, udpConn, options.TLSConfig, quicConfig.Clone(), nil)
 				}
 				if err != nil {
 					_ = udpConn.Close()
@@ -193,10 +196,6 @@ func newClient(ctx context.Context, options ClientOptions, congestionControl fun
 			h2Transport.PingTimeout = DefaultHealthCheckTimeout
 		}
 		client.roundTripper = h2Transport
-	}
-	if client.healthCheck && client.pause != nil {
-		handle := client.pause.RegisterCallback(func(int) { client.updateHealthChecks(0) })
-		context.AfterFunc(ctx, func() { client.pause.UnregisterCallback(handle) })
 	}
 	return client
 }
@@ -313,10 +312,13 @@ func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (
 		}
 		return nil, err
 	}
+	// The HTTP/3 upload may be blocked reading the pipe when the session
+	// ends. Canceling the request alone cannot interrupt that read.
+	stopUpload := context.AfterFunc(requestCtx, func() { _ = reader.Close() })
 	conn := &httpConn{
 		writer:     writer,
 		body:       response.Body,
-		cancelFn:   func() { cancel(); _ = reader.Close() },
+		cancelFn:   func() { stopUpload(); cancel(); _ = reader.Close() },
 		remoteAddr: remote,
 		client:     c,
 	}
@@ -397,10 +399,7 @@ func (c *Client) openPacket(ctx context.Context, remote net.Addr) (*clientPacket
 
 func (c *Client) Close() error {
 	c.cancel()
-	switch t := c.roundTripper.(type) {
-	case *http3.Transport:
-		return t.Close()
-	case *http2.Transport:
+	if t, ok := c.roundTripper.(*http2.Transport); ok {
 		t.CloseIdleConnections()
 	}
 	return nil
@@ -444,12 +443,18 @@ type MultiplexClient struct {
 	clients         []*Client
 	closed          bool
 	dropIdle        atomic.Bool
+	unregisterPause func()
 }
 
 func NewMultiplexClient(ctx context.Context, options ClientOptions) (*MultiplexClient, error) {
-	if options.MaxConnections == 0 && options.MinStreams == 0 && options.MaxStreams == 0 {
+	if options.MaxConnections < 0 || options.MinStreams < 0 || options.MaxStreams < 0 {
+		return nil, errors.New("multiplex limits must be non-negative")
+	}
+	if options.MaxConnections == 0 && options.MaxStreams == 0 {
 		options.MaxConnections = 8
-		options.MinStreams = 5
+		if options.MinStreams == 0 {
+			options.MinStreams = 5
+		}
 	}
 	factory, err := clientFactory(ctx, options)
 	if err != nil {
@@ -459,12 +464,30 @@ func NewMultiplexClient(ctx context.Context, options ClientOptions) (*MultiplexC
 	if threshold <= 0 && options.MaxConnections > 0 {
 		threshold = max(1, options.MinStreams)
 	}
-	return &MultiplexClient{
+	pool := &MultiplexClient{
 		ctx:             ctx,
 		newClient:       factory,
 		maxConnections:  options.MaxConnections,
 		streamThreshold: threshold,
-	}, nil
+	}
+	// Register once outside the pool lock. The pause manager invokes callbacks
+	// under its own lock, so creating clients must never register callbacks.
+	if manager := service.FromContext[pause.Manager](ctx); manager != nil {
+		handle := manager.RegisterCallback(func(event int) {
+			if event == pause.EventDevicePaused || event == pause.EventNetworkPause {
+				pool.CloseIdleConnections()
+			}
+			if options.HealthCheck {
+				pool.mutex.Lock()
+				defer pool.mutex.Unlock()
+				for _, c := range pool.clients {
+					c.updateHealthChecks(0)
+				}
+			}
+		})
+		pool.unregisterPause = sync.OnceFunc(func() { manager.UnregisterCallback(handle) })
+	}
+	return pool, nil
 }
 
 func (c *MultiplexClient) Dial(ctx context.Context, host string) (net.Conn, error) {
@@ -476,6 +499,9 @@ func (c *MultiplexClient) Dial(ctx context.Context, host string) (net.Conn, erro
 }
 
 func (c *MultiplexClient) DialPacket(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	if err := ValidateUDPEndpoint(destination); err != nil {
+		return nil, err
+	}
 	t, err := c.acquireContext(ctx)
 	if err != nil {
 		return nil, err
@@ -523,7 +549,12 @@ func (c *MultiplexClient) CloseIdleConnections() {
 
 func (c *MultiplexClient) Reset() { _ = c.closeClients(false) }
 
-func (c *MultiplexClient) Close() error { return c.closeClients(true) }
+func (c *MultiplexClient) Close() error {
+	if c.unregisterPause != nil {
+		c.unregisterPause()
+	}
+	return c.closeClients(true)
+}
 
 func (c *MultiplexClient) closeClients(permanent bool) error {
 	c.mutex.Lock()

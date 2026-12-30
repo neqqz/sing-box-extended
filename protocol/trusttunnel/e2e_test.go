@@ -252,6 +252,12 @@ func testLoopback(t *testing.T, useUTLS bool) {
 			}
 			// A network change retires the old transport even with both streams open.
 			out.(adapter.InterfaceUpdateListener).InterfaceUpdated(ctx)
+			if _, err := conn.Write(want); err == nil {
+				t.Fatal("TCP write succeeded after network change")
+			}
+			if _, err := pconn.WriteTo(udpPayload, udpDest); err == nil {
+				t.Fatal("UDP write succeeded after network change")
+			}
 			pconn.Close()
 			conn.Close()
 			if !tc.quic {

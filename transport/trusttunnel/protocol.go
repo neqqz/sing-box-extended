@@ -111,7 +111,14 @@ func (h *httpConn) Close() error {
 		if h.cancelFn != nil {
 			h.cancelFn()
 		}
-		h.mtx.Lock()
+		// Expiring an idle HTTP/2 writer resets the stream instead of
+		// sending EOF. Only interrupt writes that are still in progress.
+		if !h.mtx.TryLock() {
+			if w, ok := h.writer.(http.ResponseWriter); ok {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now())
+			}
+			h.mtx.Lock()
+		}
 		if closer, ok := h.writer.(io.Closer); ok {
 			_ = closer.Close()
 		}
@@ -132,17 +139,28 @@ func (h *httpConn) Close() error {
 func (h *httpConn) writeFlush(p []byte) (int, error) {
 	h.mtx.Lock()
 	defer h.mtx.Unlock()
-	if h.closed.Load() {
+	// Reset cancels the session synchronously, but pipe cleanup is asynchronous.
+	if h.closed.Load() || (h.client != nil && h.client.ctx.Err() != nil) {
 		return 0, net.ErrClosed
 	}
 	n, err := h.writer.Write(p)
 	if err == nil && n != len(p) {
 		err = io.ErrShortWrite
 	}
-	if err == nil && h.flusher != nil {
-		h.flusher.Flush()
+	if err == nil {
+		err = h.flush()
 	}
 	return n, err
+}
+
+func (h *httpConn) flush() error {
+	if w, ok := h.writer.(interface{ FlushError() error }); ok {
+		return w.FlushError()
+	}
+	if h.flusher != nil {
+		h.flusher.Flush()
+	}
+	return nil
 }
 
 func (h *httpConn) RemoteAddr() net.Addr {
@@ -191,15 +209,18 @@ func (t *tcpConn) Write(b []byte) (int, error) {
 }
 
 func (t *tcpConn) CloseWrite() error {
+	closer, ok := t.writer.(io.Closer)
+	if !ok {
+		// A ResponseWriter sends EOF only when ServeHTTP returns. Close
+		// the stream so neither peer waits for the other to finish reading.
+		return t.Close()
+	}
 	t.mtx.Lock()
 	defer t.mtx.Unlock()
 	if t.closed.Load() {
 		return net.ErrClosed
 	}
-	if closer, ok := t.writer.(io.Closer); ok {
-		return closer.Close()
-	}
-	return nil
+	return closer.Close()
 }
 
 // ValidatePadding rejects ranges that would silently corrupt the stream.

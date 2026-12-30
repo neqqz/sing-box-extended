@@ -40,17 +40,24 @@ func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.TrustTunnelInboundOptions](registry, C.TypeTrustTunnel, NewInbound)
 }
 
-func createFallbackHandler(server string) http.Handler {
+func parseFallback(server string) (http.Handler, string, error) {
 	if server == "" {
-		return nil
+		return nil, "", nil
 	}
 	target := server
-	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+	if !strings.Contains(target, "://") {
 		target = "http://" + target
 	}
 	u, err := url.Parse(target)
-	if err != nil {
-		return nil
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, "", E.New("invalid fallback_server: expected host:port or an HTTP(S) URL")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
 	}
 	return &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -60,7 +67,7 @@ func createFallbackHandler(server string) http.Handler {
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			http.NotFound(w, r)
 		},
-	}
+	}, net.JoinHostPort(u.Hostname(), port), nil
 }
 
 // checkSNI возвращает true, если sni разрешён (или проверка выключена).
@@ -111,6 +118,7 @@ type Inbound struct {
 	listener        *listener.Listener
 	service         *trusttunnel.Service
 	fallbackHandler http.Handler
+	fallbackAddr    string
 	h2Server        *http2.Server
 	http3Server     *http3.Server
 	httpTLSConfig   tls.ServerConfig
@@ -128,6 +136,17 @@ type Inbound struct {
 }
 
 const tlsHandshakeTimeout = 20 * time.Second
+
+// The pinned sing-quic controllers choose their own initial window.
+func checkCWND(log logger.ContextLogger, cwnd int) error {
+	if cwnd < 0 {
+		return E.New("cwnd must be non-negative")
+	}
+	if cwnd > 0 && log != nil {
+		log.Warn("trusttunnel: custom cwnd is unsupported, using the transport default")
+	}
+	return nil
+}
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrustTunnelInboundOptions) (adapter.Inbound, error) {
 	if options.TLS == nil || !options.TLS.Enabled {
@@ -150,9 +169,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if options.ClientRandomPrefixLen < 0 || options.ClientRandomPrefixLen > 32 {
 		return nil, E.New("client_random_prefix_len: must be between 1 and 32 (or 0 for default 8)")
 	}
-	networkList := options.Network.Build()
-	if len(networkList) == 0 {
-		networkList = []string{N.NetworkTCP}
+	fallbackHandler, fallbackAddr, err := parseFallback(options.FallbackServer)
+	if err != nil {
+		return nil, err
+	}
+	if err = checkCWND(logger, options.CWND); err != nil {
+		return nil, err
 	}
 	h := &Inbound{
 		Adapter: inbound.NewAdapter(C.TypeTrustTunnel, tag),
@@ -160,14 +182,15 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		router:  router,
 		logger:  logger,
 		options: options,
-		network: networkList,
+		network: options.Network.Build(), // Default to both HTTP/2 and HTTP/3.
 		listener: listener.New(listener.Options{
 			Context: ctx,
 			Logger:  logger,
 			Listen:  options.ListenOptions,
 		}),
 		randomReloader:  randomReloader,
-		fallbackHandler: createFallbackHandler(options.FallbackServer),
+		fallbackHandler: fallbackHandler,
+		fallbackAddr:    fallbackAddr,
 	}
 	if randomReloader != nil {
 		h.replayCache = tls.NewReplayCache()
@@ -221,7 +244,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		// TCP: pre-TLS peek, проверяем bytes[11:43] ClientHello.Random до хендшейка.
 		var prefixChecker *obfs.PrefixChecker
 		if h.randomReloader != nil {
-			prefixChecker = obfs.NewPrefixChecker(rawListener.Addr(), h.randomReloader, h.options.ClientRandomPrefixLen, h.options.FallbackServer, int(h.options.FallbackSNIPort), h.replayCache, h.logger)
+			prefixChecker = obfs.NewPrefixChecker(rawListener.Addr(), h.randomReloader, h.options.ClientRandomPrefixLen, h.fallbackAddr, int(h.options.FallbackSNIPort), h.replayCache, h.logger)
 		}
 		if err = h.httpTLSConfig.Start(); err != nil {
 			_ = rawListener.Close()
@@ -372,7 +395,7 @@ func (h *Inbound) acceptLoop(ctx context.Context, rawListener net.Listener, chec
 				return
 			}
 			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
+			if errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary()) {
 				delay = min(max(delay*2, 5*time.Millisecond), time.Second)
 				h.logger.Warn("trusttunnel: accept: ", err, "; retrying in ", delay)
 				select {

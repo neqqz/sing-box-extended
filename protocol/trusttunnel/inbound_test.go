@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -79,5 +80,43 @@ func TestCloseDuringClientHello(t *testing.T) {
 	_ = h.Close()
 	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("socket after shutdown: %v", err)
+	}
+}
+
+type retryListener struct {
+	net.Listener
+	calls int
+}
+
+func (l *retryListener) Accept() (net.Conn, error) {
+	l.calls++
+	if l.calls == 1 {
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: syscall.EMFILE}
+	}
+	return nil, net.ErrClosed
+}
+func TestRetryAcceptAfterEMFILE(t *testing.T) {
+	l := new(retryListener)
+	h := &Inbound{logger: log.NewNOPFactory().Logger()}
+	h.acceptLoop(t.Context(), l, nil)
+	if l.calls != 2 {
+		t.Fatalf("accept called %d times", l.calls)
+	}
+}
+
+func TestFallbackAddress(t *testing.T) {
+	for server, want := range map[string]string{
+		"example.org:8443":         "example.org:8443",
+		"https://example.org/site": "example.org:443",
+		"http://[::1]:8080/":       "[::1]:8080",
+		"http://example.org":       "example.org:80",
+	} {
+		handler, addr, err := parseFallback(server)
+		if err != nil || handler == nil || addr != want {
+			t.Errorf("%q: address %q, err %v", server, addr, err)
+		}
+	}
+	if _, _, err := parseFallback("https://"); err == nil {
+		t.Fatal("missing host accepted")
 	}
 }

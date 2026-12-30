@@ -34,13 +34,13 @@ type clientPacketConn struct {
 
 type boundPacketConn struct {
 	*clientPacketConn
-	destination [18]byte
-	validIP     bool
+	destination    [18]byte
+	destinationErr error
 }
 
 func newBoundPacketConn(conn *clientPacketConn, dst M.Socksaddr) *boundPacketConn {
-	u := &boundPacketConn{clientPacketConn: conn, validIP: dst.IsIP()}
-	if u.validIP {
+	u := &boundPacketConn{clientPacketConn: conn, destinationErr: ValidateUDPEndpoint(dst)}
+	if u.destinationErr == nil {
 		u.destination = encodeEndpoint(dst)
 	}
 	return u
@@ -55,8 +55,8 @@ func (u *boundPacketConn) Read(p []byte) (int, error) {
 }
 
 func (u *boundPacketConn) Write(p []byte) (int, error) {
-	if !u.validIP {
-		return 0, E.New("UDP destination must be an IP address")
+	if u.destinationErr != nil {
+		return 0, u.destinationErr
 	}
 	if err := u.writePacket(buf.As(p), u.destination); err != nil {
 		return 0, err
@@ -68,6 +68,19 @@ func (u *clientPacketConn) FrontHeadroom() int { return requestHeader + u.paddin
 
 func decodeEndpoint(b []byte) M.Socksaddr {
 	return M.Socksaddr{Addr: parse16BytesIP([16]byte(b)).Unmap(), Port: binary.BigEndian.Uint16(b[16:])}
+}
+
+// ValidateUDPEndpoint rejects addresses that cannot round-trip on _udp2.
+// A zero prefix of 96 bits denotes IPv4, so ::1 would become 0.0.0.1.
+func ValidateUDPEndpoint(addr M.Socksaddr) error {
+	if !addr.IsIP() {
+		return net.InvalidAddrError("UDP endpoint must be an IP address")
+	}
+	ip := addr.Addr.Unmap()
+	if ip.Is6() && parse16BytesIP(ip.As16()) != ip {
+		return net.InvalidAddrError("cannot represent UDP endpoint in TrustTunnel: " + ip.String())
+	}
+	return nil
 }
 
 func encodeEndpoint(addr M.Socksaddr) (out [18]byte) {
@@ -138,9 +151,9 @@ func (u *clientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (u *clientPacketConn) WritePacket(b *buf.Buffer, dst M.Socksaddr) error {
-	if !dst.IsIP() {
+	if err := ValidateUDPEndpoint(dst); err != nil {
 		b.Release()
-		return E.New("UDP destination must be an IP address")
+		return err
 	}
 	return u.writePacket(b, encodeEndpoint(dst))
 }

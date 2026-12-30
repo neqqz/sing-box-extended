@@ -2,6 +2,7 @@ package trusttunnel
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -213,5 +214,66 @@ func TestTCPRequestCancellation(t *testing.T) {
 				t.Fatalf("request cancellation did not interrupt %s", stage)
 			}
 		})
+	}
+}
+
+type failedFlushResponse struct{ discardResponse }
+
+func (failedFlushResponse) Flush()            {}
+func (failedFlushResponse) FlushError() error { return io.ErrClosedPipe }
+
+func TestStreamFlushError(t *testing.T) {
+	w := failedFlushResponse{}
+	conn := httpConn{writer: w, flusher: w}
+	if n, err := conn.writeFlush([]byte("hello")); n != 5 || err != io.ErrClosedPipe {
+		t.Fatalf("write returned (%d, %v)", n, err)
+	}
+
+	handler := new(writingHandler)
+	s := NewService(ServiceOptions{Handler: handler})
+	defer s.Close()
+	s.UpdateUsers(map[string]string{"user": "test"})
+	req := &http.Request{
+		Method: http.MethodConnect,
+		Header: http.Header{"Proxy-Authorization": {buildAuth("user", "test")}},
+		Host:   "192.0.2.1:443",
+		Body:   http.NoBody,
+	}
+	s.ServeHTTP(w, req)
+	if handler.called {
+		t.Fatal("dispatched TCP handler after CONNECT flush failed")
+	}
+}
+
+type idleResponse struct {
+	discardResponse
+	t *testing.T
+}
+
+func (w idleResponse) SetWriteDeadline(time.Time) error {
+	w.t.Error("setting a deadline on an idle HTTP/2 stream resets the response")
+	return nil
+}
+
+func TestServerCloseWrite(t *testing.T) {
+	r, w := io.Pipe()
+	defer w.Close()
+	conn := &tcpConn{&httpConn{writer: idleResponse{t: t}, body: r}}
+	defer conn.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.Read(make([]byte, 1))
+		done <- err
+	}()
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != io.ErrClosedPipe && err != net.ErrClosed {
+			t.Fatalf("read returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server still waiting for the client to finish sending")
 	}
 }

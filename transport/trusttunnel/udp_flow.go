@@ -68,12 +68,19 @@ func (s *Service) serveUDP(ctx context.Context, stream *httpConn, peer M.Socksad
 	}
 }
 
+// The pool rounds allocations up to size classes. Buffer.Cap reports the
+// requested size, and Bytes omits the consumed app-name prefix.
+func retainedPacketBytes(p *buf.Buffer) int64 {
+	return int64(p.Start() + cap(p.Bytes()))
+}
+
 // Return a flow only on its first packet. Bound both the per-flow backlog
 // and aggregate memory so a slow destination cannot block the other flows.
 func (m *udpMux) enqueue(pair udpPair, payload *buf.Buffer) *udpFlow {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.queued.Load()+int64(payload.Cap()) > maxUDPQueueBytes {
+	size := retainedPacketBytes(payload)
+	if m.queued.Load()+size > maxUDPQueueBytes {
 		payload.Release()
 		return nil
 	}
@@ -107,7 +114,7 @@ func (m *udpMux) enqueue(pair udpPair, payload *buf.Buffer) *udpFlow {
 		q = f.backlog
 	}
 	f.lastActive = time.Now()
-	m.queued.Add(int64(payload.Cap()))
+	m.queued.Add(size)
 	q <- payload
 	if fresh {
 		return f
@@ -162,7 +169,7 @@ func (f *udpFlow) closeLocked() {
 
 func (f *udpFlow) drain(q chan *buf.Buffer) {
 	for p := range q {
-		f.mux.queued.Add(-int64(p.Cap()))
+		f.mux.queued.Add(-retainedPacketBytes(p))
 		p.Release()
 	}
 }
@@ -195,7 +202,7 @@ func (f *udpFlow) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
 		select {
 		case p, ok := <-q:
 			if ok {
-				f.mux.queued.Add(-int64(p.Cap()))
+				f.mux.queued.Add(-retainedPacketBytes(p))
 				return f.options.Copy(p), f.pair.target, nil
 			}
 			// Closing the initial queue publishes backlog to blocked readers.
@@ -232,9 +239,9 @@ func (f *udpFlow) WritePacket(b *buf.Buffer, source M.Socksaddr) error {
 	}
 	f.lastActive = time.Now()
 	f.mux.mu.Unlock()
-	if !source.IsIP() {
+	if err := ValidateUDPEndpoint(source); err != nil {
 		b.Release()
-		return net.InvalidAddrError("UDP source must be an IP address")
+		return err
 	}
 	return f.mux.stream.writeDatagram(b, encodeEndpoint(source), f.pair.client, replyHeader)
 }
