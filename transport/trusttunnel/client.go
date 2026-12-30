@@ -296,6 +296,10 @@ func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (
 	reader, writer := io.Pipe()
 	request := c.newConnectRequest(requestCtx, host)
 	request.Body = reader
+	if host == UDPMagicAddress {
+		request.Header = request.Header.Clone()
+		request.Header.Set(udpFamilyHeader, "offer-v1")
+	}
 	response, err := c.roundTripper.RoundTrip(request)
 	if stop != nil {
 		stop()
@@ -333,6 +337,7 @@ func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (
 		cancelFn:   func() { stopUpload(); cancel(); _ = reader.Close() },
 		remoteAddr: remote,
 		client:     c,
+		udpIPv6:    host == UDPMagicAddress && response.Header.Get(udpFamilyHeader) == "accept-v1",
 	}
 	if c.healthCheck {
 		c.recordRead()
@@ -514,7 +519,7 @@ func (c *MultiplexClient) Dial(ctx context.Context, host string) (net.Conn, erro
 }
 
 func (c *MultiplexClient) DialPacket(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-	if err := ValidateUDPEndpoint(destination); err != nil {
+	if err := ValidateUDPAddress(destination); err != nil {
 		return nil, err
 	}
 	t, err := c.acquireContext(ctx)
@@ -525,7 +530,12 @@ func (c *MultiplexClient) DialPacket(ctx context.Context, destination M.Socksadd
 	if err != nil {
 		return nil, err
 	}
-	return newBoundPacketConn(conn, destination), nil
+	bound := newBoundPacketConn(conn, destination)
+	if bound.destinationErr != nil {
+		_ = conn.Close()
+		return nil, bound.destinationErr
+	}
+	return bound, nil
 }
 
 func (c *MultiplexClient) ListenPacket(ctx context.Context) (net.PacketConn, error) {

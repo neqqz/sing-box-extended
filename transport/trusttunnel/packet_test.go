@@ -2,6 +2,7 @@ package trusttunnel
 
 import (
 	"bytes"
+	"net/http"
 	"net/netip"
 	"testing"
 
@@ -38,6 +39,69 @@ func TestUDPUnrepresentableEndpoint(t *testing.T) {
 		wireAddr := encodeEndpoint(addr)
 		if got := decodeEndpoint(wireAddr[:]); got.Addr != addr.Addr.Unmap() || got.Port != addr.Port {
 			t.Fatalf("decoded %s as %s", ip, got)
+		}
+	}
+}
+
+func TestUDPFamilyFlag(t *testing.T) {
+	var wire bytes.Buffer
+	c := &clientPacketConn{httpConn: &httpConn{writer: &wire, udpIPv6: true}}
+	for _, target := range []string{"[::1]:53", "0.0.0.1:53", "[2001:db8::1]:53"} {
+		dst := M.ParseSocksaddr(target)
+		if err := c.WritePacket(buf.As([]byte{1}), dst); err != nil {
+			t.Fatal(err)
+		}
+		raw := wire.Bytes()
+		if (raw[0]&0x80 != 0) != (target == "[::1]:53") {
+			t.Fatalf("bad flag for %s", target)
+		}
+		if target == "[::1]:53" {
+			if _, _, err := readDatagram(bytes.NewReader(raw), new([requestHeader]byte), false); err == nil {
+				t.Fatal("accepted flag without negotiation")
+			}
+		}
+		pair, p, err := readDatagram(&wire, new([requestHeader]byte), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Release()
+		if pair.target != dst {
+			t.Fatalf("got %v, want %v", pair.target, dst)
+		}
+	}
+}
+
+func TestUDPFamilyRequiresConfirmation(t *testing.T) {
+	pool, err := NewMultiplexClient(t.Context(), ClientOptions{MaxConnections: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	c, err := pool.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.release()
+	for _, response := range []string{"", "offer-v1", "accept-v2", "accept-v1"} {
+		c.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Header.Get(udpFamilyHeader) != "offer-v1" {
+				t.Fatal("missing offer")
+			}
+			header := make(http.Header)
+			if response != "" {
+				header.Set(udpFamilyHeader, response)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: http.NoBody}, nil
+		})
+		conn, err := pool.DialPacket(t.Context(), M.ParseSocksaddr("[::1]:53"))
+		if conn != nil {
+			conn.Close()
+		}
+		if (err == nil) != (response == "accept-v1") {
+			t.Fatalf("confirmation %q: %v", response, err)
+		}
+		if c.count.Load() != 0 || c.headers.Get(udpFamilyHeader) != "" {
+			t.Fatal("leaked UDP stream or header")
 		}
 	}
 }

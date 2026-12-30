@@ -99,6 +99,7 @@ type httpConn struct {
 	done       *sync.WaitGroup
 	closeOnce  sync.Once
 	closed     atomic.Bool
+	udpIPv6    bool
 	mtx        sync.Mutex
 }
 

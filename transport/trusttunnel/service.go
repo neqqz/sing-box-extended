@@ -150,7 +150,7 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	var conn *httpConn
 	var tcp *serverTCPConn
 	if destination.Fqdn == UDPMagicAddress {
-		conn = new(httpConn)
+		conn = &httpConn{udpIPv6: request.Header.Get(udpFamilyHeader) == "offer-v1"}
 	} else {
 		// Keep the stream, TCP adapter and close notification in one allocation.
 		tcp = new(serverTCPConn)
@@ -196,6 +196,9 @@ func (h *httpConn) accept(writer http.ResponseWriter) error {
 	defer h.mtx.Unlock()
 	if h.closed.Load() {
 		return net.ErrClosed
+	}
+	if h.udpIPv6 {
+		writer.Header().Set(udpFamilyHeader, "accept-v1")
 	}
 	writer.WriteHeader(http.StatusOK)
 	return h.flush()

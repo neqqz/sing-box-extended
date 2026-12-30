@@ -16,7 +16,7 @@ func BenchmarkDatagramRead(b *testing.B) {
 			var wire bytes.Buffer
 			src := encodeEndpoint(M.ParseSocksaddr("192.0.2.1:53"))
 			h := &httpConn{writer: &wire}
-			if err := h.writeDatagram(buf.As(make([]byte, 1200)), [18]byte{}, src, requestHeader+padding); err != nil {
+			if err := h.writeDatagram(buf.As(make([]byte, 1200)), [18]byte{}, src, requestHeader+padding, false); err != nil {
 				b.Fatal(err)
 			}
 			var header [requestHeader]byte
@@ -24,7 +24,7 @@ func BenchmarkDatagramRead(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				r.Reset(wire.Bytes())
-				_, p, err := readDatagram(&r, &header)
+				_, p, err := readDatagram(&r, &header, false)
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -121,10 +121,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}, nil
 }
 
-// Select the first DNS result that the UDP wire format can represent.
+// Prefer legacy-compatible DNS results until the peer confirms support for ::/96.
 func (h *Outbound) resolveDestination(ctx context.Context, destination M.Socksaddr) (M.Socksaddr, error) {
 	if destination.IsIP() || !destination.IsDomain() {
-		return destination, trusttunnel.ValidateUDPEndpoint(destination)
+		return destination, trusttunnel.ValidateUDPAddress(destination)
 	}
 	if h.dnsRouter == nil {
 		return M.Socksaddr{}, E.New("dns router not available to resolve ", destination.Fqdn)
@@ -136,11 +136,18 @@ func (h *Outbound) resolveDestination(ctx context.Context, destination M.Socksad
 	if len(addresses) == 0 {
 		return M.Socksaddr{}, E.New("no address resolved for ", destination.Fqdn)
 	}
+	var extended M.Socksaddr
 	for _, address := range addresses {
 		resolved := M.Socksaddr{Addr: address, Port: destination.Port}
 		if err = trusttunnel.ValidateUDPEndpoint(resolved); err == nil {
 			return resolved, nil
 		}
+		if !extended.IsIP() && trusttunnel.ValidateUDPAddress(resolved) == nil {
+			extended = resolved
+		}
+	}
+	if extended.IsIP() {
+		return extended, nil
 	}
 	return M.Socksaddr{}, E.Cause(err, "resolve ", destination.Fqdn)
 }

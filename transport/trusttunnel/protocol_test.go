@@ -80,7 +80,7 @@ func TestUDPPacketFramingSpec(t *testing.T) {
 				_ = pw.Close()
 			}()
 
-			pair, recv, err := readDatagram(pr, new([requestHeader]byte))
+			pair, recv, err := readDatagram(pr, new([requestHeader]byte), false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -175,7 +175,7 @@ func TestUDPShortBufferKeepsNextFrame(t *testing.T) {
 	h := &httpConn{writer: &wire}
 	addr := M.ParseSocksaddr("192.0.2.1:53")
 	for _, data := range []string{"too long", "ok", ""} {
-		if err := h.writeDatagram(buf.As([]byte(data)), encodeEndpoint(addr), [18]byte{}, replyHeader); err != nil {
+		if err := h.writeDatagram(buf.As([]byte(data)), encodeEndpoint(addr), [18]byte{}, replyHeader, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -217,7 +217,7 @@ func BenchmarkUDPBoundRead(b *testing.B) {
 	h := &httpConn{writer: &wire}
 	addr := M.ParseSocksaddr("192.0.2.1:53")
 	packet := make([]byte, 1200)
-	if err := h.writeDatagram(buf.As(packet), encodeEndpoint(addr), [18]byte{}, replyHeader); err != nil {
+	if err := h.writeDatagram(buf.As(packet), encodeEndpoint(addr), [18]byte{}, replyHeader, false); err != nil {
 		b.Fatal(err)
 	}
 	r := bytes.NewReader(wire.Bytes())
@@ -257,7 +257,7 @@ func TestBoundUDPWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []M.Socksaddr{other, dst} {
-		pair, packet, err := readDatagram(&wire, new([requestHeader]byte))
+		pair, packet, err := readDatagram(&wire, new([requestHeader]byte), false)
 		if err != nil {
 			t.Fatal(err)
 		}

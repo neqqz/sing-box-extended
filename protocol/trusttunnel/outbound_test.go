@@ -22,8 +22,8 @@ func TestUDPResolveDestination(t *testing.T) {
 	router := &udpDNSRouter{addresses: []netip.Addr{netip.IPv6Loopback()}}
 	h := &Outbound{dnsRouter: router}
 	domain := M.ParseSocksaddr("example.org:53")
-	if _, err := h.resolveDestination(t.Context(), domain); err == nil {
-		t.Fatal("accepted ambiguous DNS result")
+	if got, err := h.resolveDestination(t.Context(), domain); err != nil || got != M.ParseSocksaddr("[::1]:53") {
+		t.Fatalf("IPv6-only DNS result: %v, %v", got, err)
 	}
 	router.addresses = append(router.addresses, netip.MustParseAddr("192.0.2.1"))
 	if got, err := h.resolveDestination(t.Context(), domain); err != nil || got != M.ParseSocksaddr("192.0.2.1:53") {

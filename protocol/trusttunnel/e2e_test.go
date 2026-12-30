@@ -250,6 +250,17 @@ func testLoopback(t *testing.T, useUTLS bool) {
 			if !bytes.Equal(udpBuf[:n], udpPayload) {
 				t.Fatalf("UDP echo = %q, want %q", udpBuf[:n], udpPayload)
 			}
+			// These targets share the same 16 address bytes on the legacy wire.
+			for _, target := range []string{"[::1]:53", "0.0.0.1:53", "[::1]:53"} {
+				dst := M.ParseSocksaddr(target).UDPAddr()
+				if _, err := pconn.WriteTo(udpPayload, dst); err != nil {
+					t.Fatal(err)
+				}
+				n, source, err := pconn.ReadFrom(udpBuf)
+				if err != nil || source.String() != target || !bytes.Equal(udpBuf[:n], udpPayload) {
+					t.Fatalf("target %s, source %v, error %v", target, source, err)
+				}
+			}
 			// A network change retires the old transport even with both streams open.
 			out.(adapter.InterfaceUpdateListener).InterfaceUpdated(ctx)
 			if _, err := conn.Write(want); err == nil {
@@ -278,21 +289,22 @@ func testLoopback(t *testing.T, useUTLS bool) {
 			}
 
 			// A connected UDP socket must work on a fresh session after cleanup.
-			peer := M.SocksaddrFromNet(udpDest)
-			bound, err := out.DialContext(dialCtx, N.NetworkUDP, peer)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer bound.Close()
-			if bound.RemoteAddr() != peer {
-				t.Fatalf("unexpected UDP peer %v", bound.RemoteAddr())
-			}
-			if _, err := bound.Write(udpPayload); err != nil {
-				t.Fatal(err)
-			}
-			n, err = bound.Read(udpBuf)
-			if err != nil || !bytes.Equal(udpBuf[:n], udpPayload) {
-				t.Fatalf("connected UDP echo = %q, %v", udpBuf[:n], err)
+			for _, peer := range []M.Socksaddr{M.SocksaddrFromNet(udpDest), M.ParseSocksaddr("[::1]:53")} {
+				bound, err := out.DialContext(dialCtx, N.NetworkUDP, peer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer bound.Close()
+				if bound.RemoteAddr() != peer {
+					t.Fatalf("unexpected UDP peer %v", bound.RemoteAddr())
+				}
+				if _, err := bound.Write(udpPayload); err != nil {
+					t.Fatal(err)
+				}
+				n, err = bound.Read(udpBuf)
+				if err != nil || !bytes.Equal(udpBuf[:n], udpPayload) {
+					t.Fatalf("connected UDP echo = %q, %v", udpBuf[:n], err)
+				}
 			}
 		})
 	}

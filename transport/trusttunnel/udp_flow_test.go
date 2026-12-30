@@ -35,7 +35,7 @@ func TestUDPReorderedReplies(t *testing.T) {
 	defer mux.close()
 	var flows []*udpFlow
 	for i := range clients {
-		pair, packet, err := readDatagram(&request, new([requestHeader]byte))
+		pair, packet, err := readDatagram(&request, new([requestHeader]byte), false)
 		if err != nil {
 			t.Fatal(err)
 		}

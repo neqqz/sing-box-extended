@@ -54,7 +54,7 @@ func (s *Service) serveUDP(ctx context.Context, stream *httpConn, peer M.Socksad
 	mux := &udpMux{stream: stream, flows: make(map[udpPair]*udpFlow)}
 	defer mux.close()
 	for {
-		pair, packet, err := readDatagram(stream.body, &mux.header)
+		pair, packet, err := readDatagram(stream.body, &mux.header, stream.udpIPv6)
 		if err != nil {
 			return err
 		}
@@ -239,11 +239,11 @@ func (f *udpFlow) WritePacket(b *buf.Buffer, source M.Socksaddr) error {
 	}
 	f.lastActive = time.Now()
 	f.mux.mu.Unlock()
-	if err := ValidateUDPEndpoint(source); err != nil {
+	if err := f.mux.stream.validateEndpoint(source); err != nil {
 		b.Release()
 		return err
 	}
-	return f.mux.stream.writeDatagram(b, encodeEndpoint(source), f.pair.client, replyHeader)
+	return f.mux.stream.writeDatagram(b, encodeEndpoint(source), f.pair.client, replyHeader, needsIPv6Flag(source))
 }
 
 func (f *udpFlow) LocalAddr() net.Addr { return f.mux.stream.LocalAddr() }
