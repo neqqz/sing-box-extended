@@ -178,3 +178,28 @@ func TestBoundUDPFiltersReplies(t *testing.T) {
 		})
 	}
 }
+
+func TestUDPRequestLimits(t *testing.T) {
+	var wire bytes.Buffer
+	c := &clientPacketConn{httpConn: &httpConn{writer: &wire}}
+	dst := M.ParseSocksaddr("192.0.2.1:0")
+	if err := c.WritePacket(buf.As(nil), dst); err == nil || wire.Len() != 0 {
+		t.Fatal("accepted port zero")
+	}
+	dst.Port = 53
+	data := make([]byte, 65435)
+	for _, padding := range []int{0, 8, 255} {
+		c.paddingMin, c.paddingMax = padding, 255
+		limit := 65434 - 2*padding
+		if n, err := c.WriteTo(data[:limit+1], dst); err == nil || n != 0 || wire.Len() != 0 {
+			t.Fatalf("oversized request with padding %d: %d, %v", padding, n, err)
+		}
+		if n, err := c.WriteTo(data[:limit], dst); err != nil || n != limit {
+			t.Fatalf("boundary request with padding %d: %d, %v", padding, n, err)
+		}
+		if wire.Len() != 41+padding+limit || int(wire.Bytes()[40]) != padding {
+			t.Fatalf("unexpected framing at padding %d", padding)
+		}
+		wire.Reset()
+	}
+}

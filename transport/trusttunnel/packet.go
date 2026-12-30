@@ -24,6 +24,10 @@ const (
 	udpIPv6Flag     uint32 = 1 << 31
 	replyHeader            = 4 + 2*18
 	requestHeader          = replyHeader + 1 // app name length
+
+	// Rust's http_udp_codec counts the fixed header and app name both
+	// in total_length and as deductions from its UDP payload limit.
+	maxRequestPayload = (1 << 16) - 20 - 8 - 2*(requestHeader-4)
 )
 
 var (
@@ -88,7 +92,7 @@ func needsIPv6Flag(addr M.Socksaddr) bool {
 
 // ValidateUDPAddress checks constraints shared by both wire formats.
 func ValidateUDPAddress(addr M.Socksaddr) error {
-	if !addr.IsIP() || addr.Addr.Zone() != "" || addr.Addr.Is6() && addr.Addr.IsUnspecified() {
+	if addr.Port == 0 || !addr.IsIP() || addr.Addr.Zone() != "" || addr.Addr.Is6() && addr.Addr.IsUnspecified() {
 		return net.InvalidAddrError("invalid TrustTunnel UDP address: " + addr.String())
 	}
 	return nil
@@ -239,11 +243,20 @@ func (u *clientPacketConn) WritePacket(b *buf.Buffer, dst M.Socksaddr) error {
 		b.Release()
 		return err
 	}
+	if u.peer.IsValid() && netip.AddrPortFrom(dst.Addr.Unmap(), dst.Port) != u.peer {
+		b.Release()
+		return net.ErrWriteToConnected
+	}
 	return u.writePacket(b, encodeEndpoint(dst), needsIPv6Flag(dst))
 }
 
 func (u *clientPacketConn) writePacket(b *buf.Buffer, dst [18]byte, ipv6 bool) error {
-	pad := min(randomUDPPaddingLength(u.paddingMin, u.paddingMax), MaxUDPPadding)
+	if b.Len() > maxRequestPayload-2*u.paddingMin {
+		b.Release()
+		return E.New("UDP payload too large for TrustTunnel request")
+	}
+	maxPad := min(u.paddingMax, MaxUDPPadding, (maxRequestPayload-b.Len())/2)
+	pad := randomUDPPaddingLength(u.paddingMin, maxPad)
 	return u.writeDatagram(b, [18]byte{}, dst, requestHeader+pad, ipv6)
 }
 

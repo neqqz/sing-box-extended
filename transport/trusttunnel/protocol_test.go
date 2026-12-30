@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -250,13 +251,22 @@ func TestBoundUDPWrite(t *testing.T) {
 	conn := &clientPacketConn{httpConn: &httpConn{writer: &wire, remoteAddr: dst}, paddingMin: 8, paddingMax: 8}
 	bound := newBoundPacketConn(conn, dst)
 	payload := []byte("hello")
-	if _, err := bound.WriteTo(payload, other); err != nil {
+	if n, err := bound.WriteTo(payload, other); n != 0 || err != net.ErrWriteToConnected {
+		t.Fatalf("foreign WriteTo: %d, %v", n, err)
+	}
+	wrongPort := dst
+	wrongPort.Port++
+	if err := bound.WritePacket(buf.As(payload), wrongPort); err != net.ErrWriteToConnected || wire.Len() != 0 {
+		t.Fatalf("foreign WritePacket: %v, wire length %d", err, wire.Len())
+	}
+	if _, err := bound.WriteTo(payload, dst); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bound.Write(payload); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []M.Socksaddr{other, dst} {
+	for range 2 {
+		want := dst
 		pair, packet, err := readDatagram(&wire, new([requestHeader]byte), false)
 		if err != nil {
 			t.Fatal(err)
