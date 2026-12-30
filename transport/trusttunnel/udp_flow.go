@@ -6,13 +6,11 @@ import (
 	"net"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/pipe"
 )
 
 // A single _udp2 stream can contain multiple local sockets talking to the
@@ -35,19 +33,22 @@ type udpMux struct {
 	header [requestHeader]byte
 	mu     sync.Mutex
 	flows  map[udpPair]*udpFlow
-	queued atomic.Int64
+	queued int64
 	timer  *time.Timer
 }
 
 type udpFlow struct {
-	mux        *udpMux
-	pair       udpPair
-	packets    chan *buf.Buffer
-	backlog    chan *buf.Buffer
-	drained    atomic.Bool
-	deadline   pipe.Deadline
-	options    N.ReadWaitOptions
-	lastActive time.Time
+	mux         *udpMux
+	pair        udpPair
+	small       [4]*buf.Buffer
+	packets     []*buf.Buffer
+	head, count int
+	ready       *sync.Cond
+	waiters     int
+	deadline    time.Time
+	wake        *time.Timer
+	options     N.ReadWaitOptions
+	lastActive  time.Time
 }
 
 func (s *Service) serveUDP(ctx context.Context, stream *httpConn, peer M.Socksaddr) error {
@@ -80,7 +81,7 @@ func (m *udpMux) enqueue(pair udpPair, payload *buf.Buffer) *udpFlow {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	size := retainedPacketBytes(payload)
-	if m.queued.Load()+size > maxUDPQueueBytes {
+	if m.queued+size > maxUDPQueueBytes {
 		payload.Release()
 		return nil
 	}
@@ -91,7 +92,8 @@ func (m *udpMux) enqueue(pair udpPair, payload *buf.Buffer) *udpFlow {
 			payload.Release()
 			return nil
 		}
-		f = &udpFlow{mux: m, pair: pair, packets: make(chan *buf.Buffer, 4), deadline: pipe.MakeDeadline()}
+		f = &udpFlow{mux: m, pair: pair}
+		f.packets = f.small[:]
 		m.flows[pair] = f
 		if m.timer == nil {
 			m.timer = time.AfterFunc(udpFlowTimeout, m.expire)
@@ -99,23 +101,25 @@ func (m *udpMux) enqueue(pair udpPair, payload *buf.Buffer) *udpFlow {
 			m.timer.Reset(udpFlowTimeout)
 		}
 	}
-	// Small flows (e.g. DNS) never need a full queue. Once expanded, readers
-	// drain the original channel before switching to the new one.
-	q := f.packets
-	if f.backlog != nil {
-		if len(q)+len(f.backlog) >= maxFlowPackets {
+	// Keep short bursts inline. Allocate the full ring only on overflow.
+	if f.count == len(f.packets) {
+		if f.count == maxFlowPackets {
 			payload.Release()
 			return nil
 		}
-		q = f.backlog
-	} else if len(q) == cap(q) {
-		f.backlog = make(chan *buf.Buffer, maxFlowPackets)
-		close(q)
-		q = f.backlog
+		grown := make([]*buf.Buffer, maxFlowPackets)
+		n := copy(grown, f.packets[f.head:])
+		copy(grown[n:], f.packets[:f.head])
+		clear(f.small[:])
+		f.packets, f.head = grown, 0
 	}
+	f.packets[(f.head+f.count)%len(f.packets)] = payload
+	f.count++
 	f.lastActive = time.Now()
-	m.queued.Add(size)
-	q <- payload
+	m.queued += size
+	if f.waiters > 0 {
+		f.ready.Signal()
+	}
 	if fresh {
 		return f
 	}
@@ -157,21 +161,25 @@ func (f *udpFlow) closeLocked() {
 	if len(f.mux.flows) == 0 {
 		f.mux.timer.Stop()
 	}
-	f.deadline.Set(time.Time{})
-	if f.backlog != nil {
-		close(f.backlog)
-		f.drain(f.backlog)
-	} else {
-		close(f.packets)
+	if f.wake != nil {
+		f.wake.Stop()
 	}
-	f.drain(f.packets)
+	for f.count > 0 {
+		f.popLocked().Release()
+	}
+	f.packets = nil
+	if f.ready != nil {
+		f.ready.Broadcast()
+	}
 }
 
-func (f *udpFlow) drain(q chan *buf.Buffer) {
-	for p := range q {
-		f.mux.queued.Add(-retainedPacketBytes(p))
-		p.Release()
-	}
+func (f *udpFlow) popLocked() *buf.Buffer {
+	p := f.packets[f.head]
+	f.packets[f.head] = nil
+	f.head = (f.head + 1) % len(f.packets)
+	f.count--
+	f.mux.queued -= retainedPacketBytes(p)
+	return p
 }
 
 func (f *udpFlow) Close() error {
@@ -187,34 +195,52 @@ func (f *udpFlow) InitializeReadWaiter(options N.ReadWaitOptions) bool {
 }
 
 func (f *udpFlow) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
-	q := f.packets
-	if f.drained.Load() {
-		q = f.backlog
-	}
-	for {
-		// An already expired deadline takes priority over queued packets.
-		deadline := f.deadline.Wait()
-		select {
-		case <-deadline:
-			return nil, M.Socksaddr{}, os.ErrDeadlineExceeded
-		default:
-		}
-		select {
-		case p, ok := <-q:
-			if ok {
-				f.mux.queued.Add(-retainedPacketBytes(p))
-				return f.options.Copy(p), f.pair.target, nil
-			}
-			// Closing the initial queue publishes backlog to blocked readers.
-			if q != f.packets || f.backlog == nil {
-				return nil, M.Socksaddr{}, net.ErrClosed
-			}
-			f.drained.Store(true)
-			q = f.backlog
-		case <-deadline:
+	f.mux.mu.Lock()
+	for f.packets != nil {
+		if !f.deadline.IsZero() && !time.Now().Before(f.deadline) {
+			f.mux.mu.Unlock()
 			return nil, M.Socksaddr{}, os.ErrDeadlineExceeded
 		}
+		if f.count > 0 {
+			p := f.popLocked()
+			f.mux.mu.Unlock()
+			return f.options.Copy(p), f.pair.target, nil
+		}
+		if f.ready == nil {
+			f.ready = sync.NewCond(&f.mux.mu)
+		}
+		f.waiters++
+		if f.waiters == 1 {
+			f.updateTimerLocked()
+		}
+		f.ready.Wait()
+		f.waiters--
+		if f.waiters == 0 && f.wake != nil {
+			f.wake.Stop()
+		}
 	}
+	f.mux.mu.Unlock()
+	return nil, M.Socksaddr{}, net.ErrClosed
+}
+
+// Only blocked readers need a timer. Queued packets check the deadline inline.
+func (f *udpFlow) updateTimerLocked() {
+	if f.deadline.IsZero() {
+		if f.wake != nil {
+			f.wake.Stop()
+		}
+	} else if f.wake == nil {
+		f.wake = time.AfterFunc(time.Until(f.deadline), f.wakeReaders)
+	} else {
+		f.wake.Reset(time.Until(f.deadline))
+	}
+}
+
+// A stale callback can only wake readers, which recheck the current deadline.
+func (f *udpFlow) wakeReaders() {
+	f.mux.mu.Lock()
+	f.ready.Broadcast()
+	f.mux.mu.Unlock()
 }
 
 func (f *udpFlow) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
@@ -254,7 +280,10 @@ func (f *udpFlow) SetReadDeadline(t time.Time) error {
 	if f.mux.flows[f.pair] != f {
 		return net.ErrClosed
 	}
-	f.deadline.Set(t)
+	f.deadline = t
+	if f.waiters > 0 {
+		f.updateTimerLocked()
+	}
 	return nil
 }
 

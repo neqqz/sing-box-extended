@@ -400,3 +400,36 @@ func TestMinStreamsWithoutMaxConnections(t *testing.T) {
 		t.Fatalf("six streams on %d sessions", len(pool.clients))
 	}
 }
+
+func TestPoolPauseConcurrentRelease(t *testing.T) {
+	ctx := pause.WithDefaultManager(t.Context())
+	mgr := service.FromContext[pause.Manager](ctx)
+	pool, err := NewMultiplexClient(ctx, ClientOptions{HealthCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 50 {
+			mgr.DevicePause()
+			mgr.NetworkPause()
+			mgr.DeviceWake()
+			mgr.NetworkWake()
+		}
+	}()
+	for range 50 {
+		c, err := pool.acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.updateHealthChecks(1)
+		c.closeStream()
+	}
+	<-done
+	mgr.DevicePause()
+	if len(pool.clients) != 0 {
+		t.Fatal("idle clients retained during pause")
+	}
+}

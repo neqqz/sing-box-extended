@@ -65,7 +65,7 @@ func TestUDPReorderedReplies(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if mux.queued.Load() != 0 || len(mux.flows) != 0 || replies.Len() != 0 {
+	if mux.queued != 0 || len(mux.flows) != 0 || replies.Len() != 0 {
 		t.Fatal("unexpected pending data or flows")
 	}
 }
@@ -108,7 +108,7 @@ func TestUDPFlowLifetime(t *testing.T) {
 			t.Fatalf("deadline: %v", err)
 		}
 		mux.close()
-		if mux.queued.Load() != 0 {
+		if mux.queued != 0 {
 			t.Fatal("queue not drained")
 		}
 	})
@@ -138,7 +138,7 @@ func TestUDPFlowQueueIsolation(t *testing.T) {
 		t.Fatal("packet was copied or delivered to the wrong destination")
 	}
 	mux.close()
-	if mux.queued.Load() != 0 {
+	if mux.queued != 0 {
 		t.Fatal("queue was not drained")
 	}
 }
@@ -179,13 +179,13 @@ func TestUDPQueueGrowth(t *testing.T) {
 	defer m.close()
 	pair := udpPair{target: M.ParseSocksaddr("192.0.2.1:53")}
 	f := m.enqueue(pair, buf.As([]byte{0}))
-	if f.backlog != nil {
+	if len(f.packets) != len(f.small) {
 		t.Fatal("allocated full queue for a single packet")
 	}
 	for i := 1; i <= maxFlowPackets; i++ {
 		m.enqueue(pair, buf.As([]byte{byte(i)}))
 	}
-	if m.queued.Load() != maxFlowPackets {
+	if m.queued != maxFlowPackets {
 		t.Fatal("unexpected queue size")
 	}
 	for i := range maxFlowPackets {
@@ -198,7 +198,7 @@ func TestUDPQueueGrowth(t *testing.T) {
 		}
 		p.Release()
 	}
-	if m.queued.Load() != 0 {
+	if m.queued != 0 {
 		t.Fatal("queue not drained")
 	}
 	f.Close()
@@ -244,9 +244,9 @@ func TestUDPQueueRetainedBytes(t *testing.T) {
 	packet.Extend(1025)
 	packet.Advance(16)
 	base := maxUDPQueueBytes - retained
-	m.queued.Store(base)
+	m.queued = base
 	f := m.enqueue(udpPair{}, packet)
-	if f == nil || m.queued.Load() != maxUDPQueueBytes {
+	if f == nil || m.queued != maxUDPQueueBytes {
 		t.Fatal("queue must charge the entire allocation including padding")
 	}
 	if m.enqueue(udpPair{client: [18]byte{1}}, buf.NewSize(1)) != nil {
@@ -257,12 +257,77 @@ func TestUDPQueueRetainedBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Release()
-	if m.queued.Load() != base {
+	if m.queued != base {
 		t.Fatal("read did not restore byte budget")
 	}
 	m.enqueue(udpPair{}, buf.NewSize(1025))
 	m.close()
-	if m.queued.Load() != base {
+	if m.queued != base {
 		t.Fatal("closing did not restore byte budget")
+	}
+}
+
+func TestUDPBlockedReaders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &udpMux{flows: make(map[udpPair]*udpFlow)}
+		defer m.close()
+		f := m.enqueue(udpPair{}, buf.As(nil))
+		f.SetReadDeadline(time.Now().Add(time.Second))
+		p, _, err := f.WaitReadPacket()
+		if err != nil || f.wake != nil || f.ready != nil {
+			t.Fatal("queued read started a waiter", err)
+		}
+		p.Release()
+		done := make(chan error, 3)
+		read := func() {
+			p, _, err := f.WaitReadPacket()
+			if p != nil {
+				p.Release()
+			}
+			done <- err
+		}
+		for range 3 {
+			go read()
+		}
+		synctest.Wait()
+		f.SetReadDeadline(time.Time{})
+		time.Sleep(2 * time.Second)
+		m.enqueue(udpPair{}, buf.As(nil))
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		f.SetReadDeadline(time.Now().Add(time.Second))
+		for range 2 {
+			if err := <-done; !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal(err)
+			}
+		}
+		f.SetReadDeadline(time.Time{})
+		go read()
+		synctest.Wait()
+		f.Close()
+		if err := <-done; !errors.Is(err, net.ErrClosed) {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestUDPQueueWrappedGrowth(t *testing.T) {
+	m := &udpMux{flows: make(map[udpPair]*udpFlow)}
+	defer m.close()
+	f := m.enqueue(udpPair{}, buf.As([]byte{0}))
+	read := func(i int) {
+		p, _, err := f.WaitReadPacket()
+		if err != nil || p.Bytes()[0] != byte(i) {
+			t.Fatalf("out of order at %d: %v", i, err)
+		}
+		p.Release()
+	}
+	read(0)
+	for i := 1; i <= maxFlowPackets; i++ {
+		m.enqueue(udpPair{}, buf.As([]byte{byte(i)}))
+	}
+	for i := 1; i <= maxFlowPackets; i++ {
+		read(i)
 	}
 }

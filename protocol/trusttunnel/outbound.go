@@ -20,6 +20,8 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+
+	"golang.org/x/sync/singleflight"
 )
 
 type tcpCongestionDialer struct {
@@ -207,6 +209,7 @@ type resolvingPacketConn struct {
 	N.NetPacketConn
 	outbound *Outbound
 	ctx      context.Context
+	lookups  singleflight.Group
 }
 
 func (c *resolvingPacketConn) Upstream() any { return c.NetPacketConn }
@@ -215,17 +218,27 @@ func (c *resolvingPacketConn) WritePacket(buffer *buf.Buffer, destination M.Sock
 	if destination.IsIP() {
 		return c.NetPacketConn.WritePacket(buffer, destination)
 	}
-	ctx := c.ctx
-	if ctx == nil || ctx.Err() != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), C.TCPTimeout)
-		defer cancel()
+	if destination.Port == 0 || !destination.IsDomain() {
+		buffer.Release()
+		return net.InvalidAddrError("invalid UDP destination")
 	}
-	resolved, err := c.outbound.resolveDestination(ctx, destination)
+	// Share only concurrent lookups on this socket. The DNS router owns TTLs
+	// and routing policy. Each writer keeps its own destination port.
+	result, err, _ := c.lookups.Do(destination.Fqdn, func() (any, error) {
+		ctx := c.ctx
+		if ctx == nil || ctx.Err() != nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.Background(), C.TCPTimeout)
+			defer cancel()
+		}
+		return c.outbound.resolveDestination(ctx, destination)
+	})
 	if err != nil {
 		buffer.Release()
 		return err
 	}
+	resolved := result.(M.Socksaddr)
+	resolved.Port = destination.Port
 	return c.NetPacketConn.WritePacket(buffer, resolved)
 }
 

@@ -277,3 +277,25 @@ func TestServerCloseWrite(t *testing.T) {
 		t.Fatal("server still waiting for the client to finish sending")
 	}
 }
+
+func BenchmarkUDPClientStream(b *testing.B) {
+	c, err := NewClient(b.Context(), ClientOptions{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	c.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get(udpFamilyHeader) != "offer-v1" {
+			b.Fatal("missing family negotiation")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	b.ReportAllocs()
+	for b.Loop() {
+		conn, err := c.ListenPacket(b.Context())
+		if err != nil {
+			b.Fatal(err)
+		}
+		conn.Close()
+	}
+}

@@ -58,6 +58,8 @@ type Client struct {
 	server        M.Socksaddr
 	serverURL     *url.URL
 	headers       http.Header
+	udpOnce       sync.Once
+	udpHeaders    http.Header
 	roundTripper  http.RoundTripper
 	pool          *MultiplexClient
 	pause         pause.Manager
@@ -297,8 +299,11 @@ func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (
 	request := c.newConnectRequest(requestCtx, host)
 	request.Body = reader
 	if host == UDPMagicAddress {
-		request.Header = request.Header.Clone()
-		request.Header.Set(udpFamilyHeader, "offer-v1")
+		c.udpOnce.Do(func() {
+			c.udpHeaders = c.headers.Clone()
+			c.udpHeaders.Set(udpFamilyHeader, "offer-v1")
+		})
+		request.Header = c.udpHeaders
 	}
 	response, err := c.roundTripper.RoundTrip(request)
 	if stop != nil {
@@ -454,6 +459,8 @@ func (c *Client) probe(ctx context.Context) error {
 	return nil
 }
 
+const defaultMaxConnections = 8
+
 type MultiplexClient struct {
 	mutex           sync.Mutex
 	ctx             context.Context
@@ -471,7 +478,7 @@ func NewMultiplexClient(ctx context.Context, options ClientOptions) (*MultiplexC
 		return nil, errors.New("multiplex limits must be non-negative")
 	}
 	if options.MaxConnections == 0 && options.MaxStreams == 0 {
-		options.MaxConnections = 8
+		options.MaxConnections = defaultMaxConnections
 		if options.MinStreams == 0 {
 			options.MinStreams = 5
 		}
@@ -555,7 +562,9 @@ func (c *MultiplexClient) SetKeepIdleConnections(keep bool) {
 
 func (c *MultiplexClient) CloseIdleConnections() {
 	c.mutex.Lock()
-	var idle []*Client
+	// The default pool fits on the stack during device and network pauses.
+	var local [defaultMaxConnections]*Client
+	idle := local[:0]
 	active := c.clients[:0]
 	for _, client := range c.clients {
 		if client.count.Load() == 0 {
