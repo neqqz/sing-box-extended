@@ -62,7 +62,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.QUIC && (options.TLS.KernelTx || options.TLS.KernelRx) {
 		return nil, E.New("kernel_tx/kernel_rx are not supported on QUIC")
 	}
-	if err := checkCWND(logger, options.CWND); err != nil {
+	if err := checkCWND(logger, options.CWND, options.QUIC); err != nil {
 		return nil, err
 	}
 	if err := validateUDPPadding(options.UDPPadding); err != nil {

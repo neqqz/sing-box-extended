@@ -288,3 +288,7 @@ replace github.com/sagernet/sing-box => ../
 replace github.com/sagernet/sing-mux => github.com/shtorm-7/sing-mux v0.3.10-extended-1.1.2
 
 replace github.com/shtorm-7/rmux => ../../rmux
+
+replace github.com/sagernet/sing-quic => github.com/neqqz/sing-quic v0.0.0-20261230111109-31ac9ee96ec7
+
+replace github.com/sagernet/quic-go => github.com/neqqz/quic-go v0.0.0-20261224141210-ce0b3d7d73d5

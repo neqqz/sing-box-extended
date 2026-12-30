@@ -1,53 +1,57 @@
 package congestion
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/congestion"
-	congestion_meta1 "github.com/sagernet/sing-quic/congestion_meta1"
-	congestion_meta2 "github.com/sagernet/sing-quic/congestion_meta2"
-	E "github.com/sagernet/sing/common/exceptions"
+	cubic "github.com/sagernet/sing-quic/congestion_meta1"
+	bbr "github.com/sagernet/sing-quic/congestion_meta2"
 )
 
-func NewCongestionControl(name string, _ int, timeFunc func() time.Time) (func(conn *quic.Conn) congestion.CongestionControl, error) {
-	if timeFunc == nil {
-		timeFunc = time.Now
+// NewCongestionControl takes an initial window in packets, not a fixed cap.
+// Each connection supplies its own initial datagram size.
+func NewCongestionControl(name string, cwnd int, timeFunc func() time.Time) (func(*quic.Conn) congestion.CongestionControl, error) {
+	build, err := senderFactory(name, cwnd, timeFunc)
+	if err != nil {
+		return nil, err
 	}
-	// Note: sing-quic's NewBbrSenderWithProfile and NewCubicSender do not expose
-	// an initial CWND parameter yet, so the cwnd argument is currently ignored.
-	// "bbr2" and "bbr3" alias BBR ProfileStandard on QUIC.
-	switch strings.ToLower(name) {
+	return func(conn *quic.Conn) congestion.CongestionControl {
+		return build(conn.InitialPacketSize())
+	}, nil
+}
+
+func senderFactory(name string, cwnd int, timeFunc func() time.Time) (func(congestion.ByteCount) congestion.CongestionControl, error) {
+	algorithm := strings.ToLower(name)
+	minPackets, maxPackets := 4, int(congestion.MaxCongestionWindowPackets)
+	if algorithm == "cubic" || algorithm == "reno" {
+		minPackets, maxPackets = 2, cubic.MaxCongestionWindowPackets
+	}
+	if cwnd != 0 && (cwnd < minPackets || cwnd > maxPackets) {
+		return nil, fmt.Errorf("cwnd must be 0 or between %d and %d packets", minPackets, maxPackets)
+	}
+	var profile bbr.Profile
+	switch algorithm {
 	case "", "bbr", "bbr2", "bbr3", "bbr_standard":
-		return func(conn *quic.Conn) congestion.CongestionControl {
-			return congestion_meta2.NewBbrSenderWithProfile(conn.InitialPacketSize(), congestion_meta2.ProfileStandard)
-		}, nil
+		profile = bbr.ProfileStandard
 	case "bbr_aggressive":
-		return func(conn *quic.Conn) congestion.CongestionControl {
-			return congestion_meta2.NewBbrSenderWithProfile(conn.InitialPacketSize(), congestion_meta2.ProfileAggressive)
-		}, nil
+		profile = bbr.ProfileAggressive
 	case "bbr_conservative":
-		return func(conn *quic.Conn) congestion.CongestionControl {
-			return congestion_meta2.NewBbrSenderWithProfile(conn.InitialPacketSize(), congestion_meta2.ProfileConservative)
-		}, nil
-	case "cubic":
-		return func(conn *quic.Conn) congestion.CongestionControl {
-			return congestion_meta1.NewCubicSender(
-				congestion_meta1.DefaultClock{TimeFunc: timeFunc},
-				conn.InitialPacketSize(),
-				false,
-			)
-		}, nil
-	case "reno":
-		return func(conn *quic.Conn) congestion.CongestionControl {
-			return congestion_meta1.NewCubicSender(
-				congestion_meta1.DefaultClock{TimeFunc: timeFunc},
-				conn.InitialPacketSize(),
-				true,
-			)
+		profile = bbr.ProfileConservative
+	case "cubic", "reno":
+		if timeFunc == nil {
+			timeFunc = time.Now
+		}
+		clock := cubic.DefaultClock{TimeFunc: timeFunc}
+		return func(size congestion.ByteCount) congestion.CongestionControl {
+			return cubic.NewCubicSenderWithInitialWindow(clock, size, algorithm == "reno", cwnd)
 		}, nil
 	default:
-		return nil, E.New("unknown congestion control: ", name)
+		return nil, fmt.Errorf("unknown congestion control: %s", name)
 	}
+	return func(size congestion.ByteCount) congestion.CongestionControl {
+		return bbr.NewBbrSenderWithInitialWindow(size, profile, cwnd)
+	}, nil
 }

@@ -137,13 +137,12 @@ type Inbound struct {
 
 const tlsHandshakeTimeout = 20 * time.Second
 
-// The pinned sing-quic controllers choose their own initial window.
-func checkCWND(log logger.ContextLogger, cwnd int) error {
+func checkCWND(log logger.ContextLogger, cwnd int, quicEnabled bool) error {
 	if cwnd < 0 {
 		return E.New("cwnd must be non-negative")
 	}
-	if cwnd > 0 && log != nil {
-		log.Warn("trusttunnel: custom cwnd is unsupported, using the transport default")
+	if cwnd > 0 && !quicEnabled && log != nil {
+		log.Warn("trusttunnel: cwnd only applies to QUIC, TCP uses the kernel default")
 	}
 	return nil
 }
@@ -173,7 +172,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	if err = checkCWND(logger, options.CWND); err != nil {
+	network := options.Network.Build()
+	if err = checkCWND(logger, options.CWND, common.Contains(network, N.NetworkUDP)); err != nil {
 		return nil, err
 	}
 	h := &Inbound{
@@ -182,7 +182,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		router:  router,
 		logger:  logger,
 		options: options,
-		network: options.Network.Build(), // Default to both HTTP/2 and HTTP/3.
+		network: network, // Default to both HTTP/2 and HTTP/3.
 		listener: listener.New(listener.Options{
 			Context: ctx,
 			Logger:  logger,
@@ -282,13 +282,13 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err = h.http3TLSConfig.Start(); err != nil {
 			return err
 		}
-		udpConn, err := h.listener.ListenUDP()
-		if err != nil {
-			return err
-		}
 		congestionControlFactory, err := congestion.NewCongestionControl(
 			h.options.CongestionController, h.options.CWND, ntp.TimeFuncFromContext(h.ctx),
 		)
+		if err != nil {
+			return err
+		}
+		udpConn, err := h.listener.ListenUDP()
 		if err != nil {
 			return err
 		}

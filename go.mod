@@ -286,3 +286,5 @@ replace github.com/kulikov0/headless-client => github.com/shtorm-7/headless-clie
 replace github.com/sagernet/quic-go => github.com/neqqz/quic-go v0.0.0-20261224141210-ce0b3d7d73d5
 
 replace github.com/metacubex/utls => github.com/neqqz/utls v1.8.8-0.20261211075339-2f914996c61b
+
+replace github.com/sagernet/sing-quic => github.com/neqqz/sing-quic v0.0.0-20261230111109-31ac9ee96ec7
