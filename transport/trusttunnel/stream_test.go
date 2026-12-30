@@ -143,9 +143,13 @@ func TestServiceUserUpdates(t *testing.T) {
 	}
 }
 
-type writingHandler struct{ closeHandler }
+type writingHandler struct {
+	closeHandler
+	called bool
+}
 
-func (writingHandler) NewConnection(_ context.Context, conn net.Conn, _ M.Metadata) error {
+func (h *writingHandler) NewConnection(_ context.Context, conn net.Conn, _ M.Metadata) error {
+	h.called = true
 	_, err := conn.Write([]byte("hello"))
 	return err
 }
@@ -167,29 +171,47 @@ func (w stalledResponse) SetWriteDeadline(time.Time) error {
 	return nil
 }
 
-func TestTCPRequestCancellationDuringNewConnection(t *testing.T) {
-	s := NewService(ServiceOptions{Handler: writingHandler{}})
-	defer s.Close()
-	s.UpdateUsers(map[string]string{"user": "test"})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	req := (&http.Request{
-		Method: http.MethodConnect,
-		Header: http.Header{"Proxy-Authorization": {buildAuth("user", "test")}},
-		Host:   "192.0.2.1:443", RemoteAddr: "192.0.2.2:1234", Body: http.NoBody,
-	}).WithContext(ctx)
-	w := stalledResponse{cancel: cancel, interrupted: make(chan struct{})}
-	done := make(chan struct{})
-	go func() {
-		s.ServeHTTP(w, req)
-		close(done)
-	}()
-	select {
-	case <-done:
-		if ctx.Err() == nil {
-			t.Fatal("handler did not attempt a write")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("request cancellation did not interrupt synchronous write")
+type stalledFlushResponse struct{ stalledResponse }
+
+func (w stalledFlushResponse) Flush() {
+	w.cancel()
+	<-w.interrupted
+}
+
+func TestTCPRequestCancellation(t *testing.T) {
+	for _, stage := range []string{"flush", "write"} {
+		t.Run(stage, func(t *testing.T) {
+			handler := new(writingHandler)
+			s := NewService(ServiceOptions{Handler: handler})
+			defer s.Close()
+			s.UpdateUsers(map[string]string{"user": "test"})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req := (&http.Request{
+				Method:     http.MethodConnect,
+				Header:     http.Header{"Proxy-Authorization": {buildAuth("user", "test")}},
+				Host:       "192.0.2.1:443",
+				RemoteAddr: "192.0.2.2:1234",
+				Body:       http.NoBody,
+			}).WithContext(ctx)
+			w := stalledResponse{cancel: cancel, interrupted: make(chan struct{})}
+			var writer http.ResponseWriter = w
+			if stage == "flush" {
+				writer = stalledFlushResponse{w}
+			}
+			done := make(chan struct{})
+			go func() {
+				s.ServeHTTP(writer, req)
+				close(done)
+			}()
+			select {
+			case <-done:
+				if ctx.Err() == nil || handler.called != (stage == "write") {
+					t.Fatalf("unexpected handler dispatch during %s cancellation", stage)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("request cancellation did not interrupt %s", stage)
+			}
+		})
 	}
 }

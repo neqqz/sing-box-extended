@@ -185,6 +185,13 @@ func (f *udpFlow) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
 		q = f.backlog
 	}
 	for {
+		// An already expired deadline takes priority over queued packets.
+		deadline := f.deadline.Wait()
+		select {
+		case <-deadline:
+			return nil, M.Socksaddr{}, os.ErrDeadlineExceeded
+		default:
+		}
 		select {
 		case p, ok := <-q:
 			if ok {
@@ -197,7 +204,7 @@ func (f *udpFlow) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
 			}
 			f.drained.Store(true)
 			q = f.backlog
-		case <-f.deadline.Wait():
+		case <-deadline:
 			return nil, M.Socksaddr{}, os.ErrDeadlineExceeded
 		}
 	}
@@ -232,8 +239,17 @@ func (f *udpFlow) WritePacket(b *buf.Buffer, source M.Socksaddr) error {
 	return f.mux.stream.writeDatagram(b, encodeEndpoint(source), f.pair.client, replyHeader)
 }
 
-func (f *udpFlow) LocalAddr() net.Addr               { return f.mux.stream.LocalAddr() }
-func (f *udpFlow) FrontHeadroom() int                { return replyHeader }
-func (f *udpFlow) SetReadDeadline(t time.Time) error { f.deadline.Set(t); return nil }
-func (f *udpFlow) SetWriteDeadline(time.Time) error  { return os.ErrInvalid }
-func (f *udpFlow) SetDeadline(time.Time) error       { return os.ErrInvalid }
+func (f *udpFlow) LocalAddr() net.Addr { return f.mux.stream.LocalAddr() }
+func (f *udpFlow) FrontHeadroom() int  { return replyHeader }
+func (f *udpFlow) SetReadDeadline(t time.Time) error {
+	f.mux.mu.Lock()
+	defer f.mux.mu.Unlock()
+	if f.mux.flows[f.pair] != f {
+		return net.ErrClosed
+	}
+	f.deadline.Set(t)
+	return nil
+}
+
+func (f *udpFlow) SetWriteDeadline(time.Time) error { return os.ErrInvalid }
+func (f *udpFlow) SetDeadline(time.Time) error      { return os.ErrInvalid }

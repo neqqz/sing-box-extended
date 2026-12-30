@@ -169,14 +169,14 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	}
 	defer s.untrackConn(conn)
 	defer conn.Close()
-	writer.WriteHeader(http.StatusOK)
-	if flusher != nil {
-		flusher.Flush()
-	}
 	ctx := auth.ContextWithUser(request.Context(), username)
-	// NewConnection itself can block on a flow-controlled write.
+	// Both the CONNECT flush and NewConnection can block on writes.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
+	conn.accept(writer)
+	if conn.closed.Load() || ctx.Err() != nil {
+		return
+	}
 
 	if destination.Fqdn == UDPMagicAddress {
 		if err := s.serveUDP(ctx, conn, peer); err != nil && !isBenignStreamClose(err) && s.logger != nil {
@@ -188,6 +188,19 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		Protocol: "trusttunnel", Source: peer, Destination: destination,
 	}); err == nil {
 		conn.done.Wait()
+	}
+}
+
+// Serialize the initial response with Close, just like subsequent writes.
+func (h *httpConn) accept(writer http.ResponseWriter) {
+	h.mtx.Lock()
+	defer h.mtx.Unlock()
+	if h.closed.Load() {
+		return
+	}
+	writer.WriteHeader(http.StatusOK)
+	if h.flusher != nil {
+		h.flusher.Flush()
 	}
 }
 

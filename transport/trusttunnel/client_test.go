@@ -76,6 +76,36 @@ func TestDialCancellation(t *testing.T) {
 	}
 }
 
+func TestManualHealthCheckCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, err := NewClient(t.Context(), ClientOptions{HealthCheck: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		var calls int
+		client.roundTripper = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			_ = client.Close()
+			synctest.Wait()
+			if r.Context().Err() == nil {
+				t.Error("session close did not cancel manual probe")
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, ctx := range []context.Context{canceled, t.Context(), t.Context()} {
+			if err := client.HealthCheck(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("HealthCheck = %v, want cancellation", err)
+			}
+		}
+		if calls != 1 || client.lastRead.Load() != 0 {
+			t.Fatalf("probe calls = %d, last read = %d", calls, client.lastRead.Load())
+		}
+	})
+}
+
 func TestHealthCheckOnlyWhenIdle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, err := NewClient(t.Context(), ClientOptions{HealthCheck: true})

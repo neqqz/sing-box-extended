@@ -206,3 +206,32 @@ func TestUDPQueueGrowth(t *testing.T) {
 		t.Fatalf("closed queue: %v", err)
 	}
 }
+
+func TestUDPExpiredReadDeadline(t *testing.T) {
+	m := &udpMux{flows: make(map[udpPair]*udpFlow)}
+	defer m.close()
+	f := m.enqueue(udpPair{}, buf.As([]byte("queued")))
+	if err := f.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for range 16 {
+		if _, _, err := f.WaitReadPacket(); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("read with expired deadline: %v", err)
+		}
+	}
+	if err := f.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := f.WaitReadPacket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Release()
+	if string(p.Bytes()) != "queued" {
+		t.Fatalf("unexpected packet %q", p.Bytes())
+	}
+	f.Close()
+	if err := f.SetReadDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("deadline after close: %v", err)
+	}
+}

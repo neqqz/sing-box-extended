@@ -193,10 +193,10 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	scope.Add(h.Close)
 
 	// Горячая замена client_random_prefix / client_random_prefix_secret из файлов.
+	prefixCtx := h.ctx
 	if h.randomReloader != nil {
-		reloadCtx, cancel := context.WithCancel(h.ctx)
-		h.randomCancel = cancel
-		go h.randomReloader.Run(reloadCtx, 0, h.logger)
+		prefixCtx, h.randomCancel = context.WithCancel(h.ctx)
+		go h.randomReloader.Run(prefixCtx, 0, h.logger)
 	}
 
 	if common.Contains(h.network, N.NetworkTCP) {
@@ -239,7 +239,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			h.h2Server.ReadIdleTimeout = h.options.KeepAlivePeriod.Build()
 			h.h2Server.PingTimeout = 15 * time.Second
 		}
-		go h.acceptLoop(rawListener, prefixChecker)
+		go h.acceptLoop(prefixCtx, rawListener, prefixChecker)
 	}
 
 	// ── UDP / HTTP3 (QUIC) ─────────────────────────────────────────────
@@ -363,7 +363,7 @@ func (h *Inbound) Close() error {
 	)
 }
 
-func (h *Inbound) acceptLoop(rawListener net.Listener, checker *obfs.PrefixChecker) {
+func (h *Inbound) acceptLoop(ctx context.Context, rawListener net.Listener, checker *obfs.PrefixChecker) {
 	var delay time.Duration
 	for {
 		rawConn, err := rawListener.Accept()
@@ -378,7 +378,7 @@ func (h *Inbound) acceptLoop(rawListener net.Listener, checker *obfs.PrefixCheck
 				select {
 				case <-time.After(delay):
 					continue
-				case <-h.ctx.Done():
+				case <-ctx.Done():
 					return
 				}
 			}
@@ -386,19 +386,20 @@ func (h *Inbound) acceptLoop(rawListener net.Listener, checker *obfs.PrefixCheck
 			return
 		}
 		delay = 0
-		trusttunnel.SetTCPCongestionControl(rawConn, h.options.CongestionController)
+		// Shutdown must interrupt partial ClientHellos and fallback relays too.
+		if !h.trackConn(rawConn) {
+			return
+		}
 		go func() {
+			defer h.untrackConn(rawConn)
+			trusttunnel.SetTCPCongestionControl(rawConn, h.options.CongestionController)
 			conn := rawConn
 			if checker != nil {
 				var ok bool
-				if conn, ok = checker.Check(rawConn); !ok {
+				if conn, ok = checker.CheckContext(ctx, rawConn); !ok {
 					return
 				}
 			}
-			if !h.trackConn(conn) {
-				return
-			}
-			defer h.untrackConn(conn)
 			h.serveConn(conn)
 		}()
 	}

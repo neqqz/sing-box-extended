@@ -184,13 +184,19 @@ const (
 // true on a match. Otherwise it consumes conn itself (drop, or relay to the
 // fallback until it ends) and returns false.
 func (l *PrefixChecker) Check(conn net.Conn) (net.Conn, bool) {
+	return l.CheckContext(context.Background(), conn)
+}
+
+// CheckContext binds fallback lookups, dials and relays to the listener lifetime.
+// The caller closes the accepted socket to interrupt the initial read.
+func (l *PrefixChecker) CheckContext(ctx context.Context, conn net.Conn) (net.Conn, bool) {
 	peeked, result := l.checkRandom(conn)
 	switch result {
 	case peekMatched:
 		return &peekedConn{Conn: conn, buf: peeked}, true
 	case peekMismatch:
 		if l.fallback != "" {
-			l.relayToFallback(conn, peeked)
+			l.relayToFallback(ctx, conn, peeked)
 			return nil, false
 		}
 	}
@@ -440,7 +446,7 @@ func extractKeyShareFromClientHelloBody(body []byte) ([]byte, bool) {
 // splices the rest bidirectionally. Used for connections whose
 // client_random_prefix didn't match — instead of a telltale reset, the
 // prober gets the real, matching TLS response for the domain it asked for.
-func (l *PrefixChecker) relayToFallback(conn net.Conn, peeked []byte) {
+func (l *PrefixChecker) relayToFallback(ctx context.Context, conn net.Conn, peeked []byte) {
 	defer conn.Close()
 
 	releaseRelay, ok := l.acquireRelay(conn)
@@ -463,7 +469,7 @@ func (l *PrefixChecker) relayToFallback(conn net.Conn, peeked []byte) {
 	if target == "" {
 		return
 	}
-	if l.isSelfLoop(target) {
+	if l.isSelfLoop(ctx, target) {
 		// The SNI the prober sent resolves back to us — this legitimately
 		// happens for cert_domain, whose DNS A record has to point here
 		// for HTTP-01 ACME validation. Aborting right after ClientHello
@@ -474,7 +480,7 @@ func (l *PrefixChecker) relayToFallback(conn net.Conn, peeked []byte) {
 		// use to single this server out. Instead, degrade to the static
 		// fallback_server (a real, unrelated site) so this probe still gets
 		// an indistinguishable relay, same as any other SNI would.
-		if l.fallback == "" || l.isSelfLoop(l.fallback) {
+		if l.fallback == "" || l.isSelfLoop(ctx, l.fallback) {
 			l.logger.Error("trusttunnel inbound: fallback target ", target, " resolves back to this server and no usable fallback_server is configured; closing without a response")
 			return
 		}
@@ -483,12 +489,17 @@ func (l *PrefixChecker) relayToFallback(conn net.Conn, peeked []byte) {
 		dialer.Control = nil
 	}
 
-	upstream, err := dialer.Dial("tcp", target)
+	upstream, err := dialer.DialContext(ctx, "tcp", target)
 	if err != nil {
 		l.logger.Debug("trusttunnel inbound: fallback dial to ", target, " failed: ", err)
 		return
 	}
 	defer upstream.Close()
+	stop := context.AfterFunc(ctx, func() {
+		_ = upstream.Close()
+		_ = conn.Close()
+	})
+	defer stop()
 	deadline := time.Now().Add(fallbackRelayLifetime)
 	_ = upstream.SetDeadline(deadline)
 	_ = conn.SetDeadline(deadline)
@@ -585,7 +596,7 @@ func (l *PrefixChecker) captureClientHelloSNI(conn net.Conn, already []byte) ([]
 // exhausting sockets/goroutines. Checked by port first (cheap), then by
 // resolving the host and comparing against this machine's own interface
 // addresses.
-func (l *PrefixChecker) isSelfLoop(target string) bool {
+func (l *PrefixChecker) isSelfLoop(ctx context.Context, target string) bool {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil || l.ownPort == "" || port != l.ownPort {
 		return false
@@ -594,7 +605,7 @@ func (l *PrefixChecker) isSelfLoop(target string) bool {
 	if parsedIP := net.ParseIP(host); parsedIP != nil {
 		ips = []net.IPAddr{{IP: parsedIP}}
 	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), selfLoopLookupTimeout)
+		ctx, cancel := context.WithTimeout(ctx, selfLoopLookupTimeout)
 		defer cancel()
 		var err error
 		ips, err = net.DefaultResolver.LookupIPAddr(ctx, host)

@@ -2,10 +2,13 @@ package obfs
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"io"
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 )
 
 func buildTestClientHello(random [32]byte, keyShareEntries []byte) []byte {
@@ -21,9 +24,9 @@ func buildTestClientHello(random [32]byte, keyShareEntries []byte) []byte {
 	var body bytes.Buffer
 	body.Write([]byte{0x03, 0x03}) // client_version TLS 1.2 legacy
 	body.Write(random[:])
-	body.WriteByte(0)                           // session_id len
-	body.Write([]byte{0x00, 0x02, 0x13, 0x01})  // cipher_suites
-	body.Write([]byte{0x01, 0x00})              // compression_methods
+	body.WriteByte(0)                          // session_id len
+	body.Write([]byte{0x00, 0x02, 0x13, 0x01}) // cipher_suites
+	body.Write([]byte{0x01, 0x00})             // compression_methods
 	_ = binary.Write(&body, binary.BigEndian, uint16(ext.Len()))
 	body.Write(ext.Bytes())
 
@@ -158,5 +161,39 @@ func TestPrefixCheckerAcquireRelayPerIP(t *testing.T) {
 	relOther()
 	for _, rel := range releases {
 		rel()
+	}
+}
+
+func TestCancelIdleFallback(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_ = listener.SetDeadline(time.Now().Add(2 * time.Second))
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	checker := &PrefixChecker{fallback: listener.Addr().String(), relaySem: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		checker.relayToFallback(ctx, conn, []byte("hello"))
+	}()
+	upstream, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	_ = upstream.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.ReadFull(upstream, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("idle relay still running after cancellation")
 	}
 }

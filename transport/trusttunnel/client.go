@@ -250,7 +250,7 @@ func (c *Client) loopHealthCheck(ctx context.Context) {
 			continue
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, DefaultHealthCheckTimeout)
-		err := c.HealthCheck(probeCtx)
+		err := c.probe(probeCtx)
 		cancel()
 		if ctx.Err() != nil {
 			return
@@ -264,16 +264,19 @@ func (c *Client) loopHealthCheck(ctx context.Context) {
 	}
 }
 
+func (c *Client) contextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.ctx.Err()
+}
+
 func (c *Client) openStream(ctx context.Context, host string, remote net.Addr) (*httpConn, error) {
 	// Pooled clients reserve the stream under the pool lock.
 	if c.pool == nil {
 		c.count.Add(1)
 	}
-	if err := ctx.Err(); err != nil {
-		c.release()
-		return nil, err
-	}
-	if err := c.ctx.Err(); err != nil {
+	if err := c.contextErr(ctx); err != nil {
 		c.release()
 		return nil, err
 	}
@@ -404,12 +407,27 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) HealthCheck(ctx context.Context) error {
+	// Manual probes may have a caller context independent of the session.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	return c.probe(ctx)
+}
+
+func (c *Client) probe(ctx context.Context) error {
+	if err := c.contextErr(ctx); err != nil {
+		return err
+	}
 	req := c.newConnectRequest(ctx, HealthCheckMagicAddress)
 	response, err := c.roundTripper.RoundTrip(req)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
+	if err := c.contextErr(ctx); err != nil {
+		return err
+	}
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status code: %d", response.StatusCode)
 	}
